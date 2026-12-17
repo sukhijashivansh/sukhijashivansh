@@ -24,6 +24,13 @@ F = 60                   # frames per loop
 DELAY = 80               # ms per frame
 HOR = 130                # lake surface line
 SUN_LINE = 100           # screen y of a body at altitude 0 (behind the far range)
+# one pinhole camera shared by the terrain, the meadow and the water
+HY = 118.0               # true horizon on screen
+CAM_H = 10.0             # camera height above the lake
+FOC = 200.0              # focal length in art pixels
+Z0 = CAM_H * FOC / (HOR - HY)   # distance to the far shore
+PEAK_X = 100.0           # world x of the main peak
+MT_SCALE = 1.0           # overall mountain height
 TAU = 2 * math.pi
 
 YY, XX = np.mgrid[0:H, 0:W].astype(float)
@@ -63,6 +70,16 @@ def hsh(*a):
         x = (x * 0x85EBCA6B + 0xC2B2AE35) & 0xFFFFFFFF
     x ^= x >> 16
     return (x & 0xFFFF) / 65536.0
+
+
+def vhash(a, b, seed=0):
+    """Vectorised integer hash -> [0, 1)."""
+    a = np.asarray(a).astype(np.int64)
+    b = np.asarray(b).astype(np.int64)
+    h = (a * 374761393 + b * 668265263 + seed * 1442695041) & 0xFFFFFFFF
+    h = ((h ^ (h >> 13)) * 1274126177) & 0xFFFFFFFF
+    h = h ^ (h >> 16)
+    return (h & 0xFFFF) / 65536.0
 
 
 def loop_off(t, r, k=1, ph=0.0):
@@ -239,8 +256,11 @@ FIREFLY = (214, 255, 120)
 
 # ---------------------------------------------------------------- scene
 class Scene:
-    LEFT = [(0, 136), (40, 137), (78, 139), (108, 144), (126, 152), (140, 166), (150, 186), (154, 200)]
-    RIGHT = [(258, 200), (264, 184), (276, 168), (294, 158), (322, 152), (360, 149), (400, 148)]
+    TREE_BASE = (84, 142)
+    LEFT = [(0, 139), (30, 137), (62, 136), (92, 137), (114, 141), (132, 147), (148, 157), (160, 170),
+            (168, 186), (172, 200)]
+    RIGHT = [(262, 200), (268, 186), (278, 173), (288, 165), (300, 157), (312, 153), (340, 152),
+             (370, 150), (400, 149)]
 
     def __init__(self, local_dt, lat, lon, label):
         self.local = local_dt
@@ -321,6 +341,7 @@ class Scene:
         self._build_mountains()
         self._build_ground()
         self._build_cabin()
+        self._build_water_details()
         self._build_tree()
         self._build_grass()
         self._build_sprites()
@@ -340,6 +361,7 @@ class Scene:
               * clamp(1 - abs(self.alt + 1) / 9) * 0.6)
         g = np.floor(np.clip(g, 0, 0.92) * 14 + BAYER) / 14
         img = vmix(img, self.sun_glow, g)
+        self.sky_glow = img.copy()
 
         # Milky Way + stars
         self.stars = None
@@ -411,86 +433,137 @@ class Scene:
                 elif self.night > 0.5:
                     img[y, x] = img[y, x] * 0.9 + np.array((120, 130, 190)) * 0.1
 
-    def _ridged(self, x, sc, seed_y, oct_=5):
-        s, amp, f, norm = 0.0, 0.5, sc, 0.0
+    # ================================================================ terrain (height-field ray march)
+    def _ridged2(self, x, y, oct_=7):
+        """Ridged multifractal: each octave is weighted by the one before, so detail
+        gathers along ridgelines the way erosion leaves it."""
+        nz = self.nz_fixed
+        s, norm = 0.0, 0.0
+        amp, f, w = 0.5, 1.0, 1.0
         for o in range(oct_):
-            n = self.nz_fixed(x * f + o * 13.1, np.full_like(x, seed_y + o * 5.3))
-            s = s + amp * (1 - np.abs(2 * n - 1)) ** 2
+            r = 1 - np.abs(2 * nz(x * f + o * 17.3, y * f + o * 9.1) - 1)
+            r = r * r * w
+            w = np.clip(r * 1.8, 0, 1)
+            s = s + r * amp
             norm += amp
-            amp *= 0.5
-            f *= 2.1
+            amp *= 0.52
+            f *= 2.02
         return s / norm
 
+    def terrain_h(self, wx, z):
+        nz = self.nz_fixed
+        u, v = wx / 620.0, z / 620.0
+        wu = nz(u * 0.6 + 31.7, v * 0.6 + 3.1) - 0.5
+        wv = nz(u * 0.6 + 7.3, v * 0.6 + 41.9) - 0.5
+        r = self._ridged2(u + 0.8 * wu + 50, v + 0.8 * wv + 20)
+        far = smooth(Z0 + 120, 1300.0, z)
+        peak = np.exp(-((wx - PEAK_X) / 520.0) ** 2 - ((z - 1600.0) / 600.0) ** 2)
+        mass = 0.4 + 0.6 * nz.fbm(u * 0.35 + 70, v * 0.35 + 11, 3)
+        hills = 5 + 14 * nz.fbm(wx / 90.0 + 200, z / 90.0, 4) * smooth(Z0 - 10, Z0 + 200, z)
+        return hills + far * (MT_SCALE * (420 * mass * r ** 1.15 + 520 * peak * (0.6 + 0.4 * r)))
+
     def _build_mountains(self):
+        nz = self.nz_fixed
+        rows = np.arange(HOR, dtype=float)[:, None]
+        cols = np.arange(W, dtype=float)
+        ybuf = np.full(W, float(HOR))
+        hz = np.zeros((HOR, W))
+        hh = np.zeros((HOR, W))
+        z = Z0
+        while z < 7000:
+            wx = (cols - W / 2) * z / FOC
+            h = self.terrain_h(wx, np.full(W, z))
+            y = HY - (h - CAM_H) * FOC / z
+            m = (rows >= y[None]) & (rows < ybuf[None])
+            if m.any():
+                hz[m] = z
+                hh[m] = np.broadcast_to(h[None], m.shape)[m]
+            ybuf = np.minimum(ybuf, y)
+            z *= 1.006
+        self.ridge_y = ybuf
+        P = hz > 0
+        py, px = np.nonzero(P)
+        pz, ph = hz[P], hh[P]
+        pwx = (px - W / 2) * pz / FOC
+        e = np.maximum(2.0, pz * 0.005)
+        dx = (self.terrain_h(pwx + e, pz) - ph) / e
+        dz = (self.terrain_h(pwx, pz + e) - ph) / e
+        nl = np.sqrt(dx * dx + 1 + dz * dz)
+        Nx, Ny, Nz = -dx / nl, 1 / nl, -dz / nl
+
+        src_alt = self.alt if self.alt > -3 else self.moon_alt
+        elev = clamp(src_alt / 45, 0.06, 1.0)
+        L = np.array([self.lx * 0.85, 0.3 + 0.7 * elev, -0.55])
+        L /= np.linalg.norm(L)
+        diff = np.clip(Nx * L[0] + Ny * L[1] + Nz * L[2], 0, 1)
+
+        slope = 1 - Ny
+        zb = nz.fbm(pwx / 40.0 + 9, pz / 40.0, 3)
+        near = np.exp(-(pz - Z0) / 450.0)            # how much fine detail survives distance
+        tree_line = 120 + 120 * (zb - 0.5) * 2 + 40 * (1 - Ny)
+        snow_line = 300 * MT_SCALE + 140 * (zb - 0.5) - 160 * (Ny - 0.8) + (BAYER[py, px] - 0.5) * 16
+        strata = 0.8 + 0.4 * nz(ph / 7.0 + pwx / 260.0, pwx / 90.0 + 4)
+        crack = nz(pwx / 3.0 + 11, ph / 3.0) < 0.28
+        alb = np.array((118, 110, 104), dtype=float) * strata[:, None]
+        alb[crack] *= 1 - 0.25 * near[crack, None]
+        scree = (slope < 0.35) & (ph > tree_line)
+        alb[scree] = alb[scree] * 0.6 + np.array((150, 140, 124)) * 0.4
+        meadow = (ph < tree_line + 40) & (ph >= tree_line) & (slope < 0.5)
+        alb[meadow] = np.array((92, 104, 68)) * (0.85 + 0.3 * zb[meadow, None])
+        forest = (ph < tree_line) & (slope < 0.75)
+        crowns = (vhash(px, py, 31) > 0.62) * 0.25 - (vhash(px + 1, py + 1, 32) > 0.7) * 0.3
+        canopy = 0.75 + 0.5 * (nz(pwx / 5.0 + 3, pz / 5.0 + 8) - 0.5) * near + crowns * (0.4 + 0.6 * near)
+        fgrad = np.clip((ph - 10) / 140, 0, 1)
+        fcol = np.array((30, 58, 44)) * (1 - fgrad[:, None]) + np.array((52, 80, 54)) * fgrad[:, None]
+        alb[forest] = fcol[forest] * canopy[forest, None]
+        snow = (ph > snow_line) & (slope < 0.62)
+        alb[snow] = np.array((236, 242, 252)) * (0.93 + 0.07 * zb[snow, None])
+
+        shade = np.floor(diff * 7 + BAYER[py, px]) / 7      # posterised light: pixel-art banding
+        sky_amb = (0.55 + 0.45 * Ny)[:, None]
+        c = alb * (self.amb * sky_amb + self.dcol * self.direct * shade[:, None] * 1.2)
+        c[snow] += np.array((10, 16, 34)) * self.amb      # snow picks up sky blue in shade
+        haze = (1 - np.exp(-(pz - Z0) / 1600.0)) * 0.86
+        haze = np.floor(haze * 12 + BAYER[py, px] * 0.999) / 12
+        c = c + (self.sky_glow[py, px] - c) * haze[:, None]
+
         col = np.zeros((H, W, 3))
         alpha = np.zeros((H, W), dtype=bool)
+        col[py, px] = c
+        alpha[py, px] = True
+
+        # a ragged line of pines on the far shore
         hor = np.array(self.sky_hor)
-        x = np.arange(W, dtype=float)
-        lx = self.lx
-        rock = self.nz_fixed.fbm((XX + YY * 0.5) * 0.07, (YY - XX * 0.3) * 0.07, 5)
-        gx = np.zeros_like(rock)
-        gx[:, 1:-1] = rock[:, 2:] - rock[:, :-2]
-        kern = np.ones(9) / 9
-
-        def layer(ridge, base_col, haze, snow_y=None, tex=0.0, forest=False):
-            rr = ridge[None, :]
-            m = (YY >= rr) & (YY < HOR)
-            dr = np.zeros(W)
-            dr[1:-1] = ridge[2:] - ridge[:-2]
-            dr = np.convolve(np.pad(dr, 4, mode="edge"), kern, mode="valid")
-            depth = YY - rr
-            face = np.clip(dr * 0.45, -1, 1)[None, :] * np.exp(-np.clip(depth, 0, None) / 45)
-            n = np.clip((face + gx * 5) * lx + 0.12, -1, 1)
-            n = np.floor(n * 4 + BAYER) / 4
-            base = np.array(base_col, dtype=float) * (1 + (rock - 0.5) * tex)[..., None]
-            base = base * (1 - np.clip(depth, 0, 40)[..., None] * 0.006)
-            if forest:
-                dots = self.nz_fixed(XX * 0.7, YY * 0.9) > 0.58
-                base = np.where(dots[..., None], base * 0.78, base)
-            if snow_y is not None:
-                sn = (YY < snow_y + (rock - 0.5) * 18) & (depth < 32)
-                base = np.where(sn[..., None], np.array((228, 234, 246)), base)
-            c = self.light(base, n)
-            hz = haze + 0.14 * smooth(0, 60, depth)
-            c = vmix(c, hor, np.clip(hz, 0, 0.85))
-            col[m] = c[m]
-            alpha[m] = True
-
-        far = 114 - 82 * self._ridged(x, 0.0052, 25.5) ** 1.15
-        layer(far, (104, 114, 146), 0.26, snow_y=72, tex=0.35)
-        mid = 120 - 34 * self._ridged(x, 0.009, 9.0, 4)
-        layer(mid, (60, 86, 98), 0.18, tex=0.4, forest=True)
-        near = 124 - 6 * self.nz_fixed.fbm(x * 0.02, np.full(W, 3.3), 3)
-        layer(near, (30, 58, 44), 0.12, tex=0.2, forest=True)
-
-        # pine line on the far shore
         r = random.Random(5)
-        px = 0.0
-        while px < W:
-            hgt = r.randint(6, 17)
-            bx = int(px)
-            by = int(near[min(W - 1, bx)]) + 3
+        pxs = 0.0
+        while pxs < W:
+            hgt = r.randint(4, 11)
+            bx = int(pxs)
+            by = HOR - 1 - r.randint(0, 2)
             for j in range(hgt):
                 yy = by - hgt + j
-                hw = int((j / hgt) * hgt * 0.3 + (1 if j % 3 == 2 else 0))
-                for dx in range(-hw, hw + 1):
-                    xx = bx + dx
+                hw = int((j / hgt) * hgt * 0.32 + (1 if j % 3 == 2 else 0))
+                for ddx in range(-hw, hw + 1):
+                    xx = bx + ddx
                     if 0 <= xx < W and 0 <= yy < HOR:
-                        side = dx * lx
-                        n = 0.6 if side > 0 and abs(dx) >= hw - 1 else -0.3 if side < 0 else 0.0
-                        c = self.light((30 + 10 * (j % 3 == 0), 62, 46), n)
-                        col[yy, xx] = c + (hor - c) * 0.10
+                        side = ddx * self.lx
+                        n = 0.7 if side > 0 and abs(ddx) >= hw - 1 else -0.3 if side < 0 else 0.0
+                        cc = self.light((28 + 10 * (j % 3 == 0), 58, 44), n)
+                        col[yy, xx] = cc + (hor - cc) * 0.12
                         alpha[yy, xx] = True
-            px += r.uniform(2.0, 4.5)
-        col[HOR - 1, :] = self.light((24, 40, 36)) * 0.9 + hor * 0.1
+            pxs += r.uniform(1.5, 4.0)
+        col[HOR - 1, :] = self.light((22, 36, 34)) * 0.9 + hor * 0.1
         alpha[HOR - 1, :] = True
         self.mcol, self.malpha = col, alpha
 
+    # ================================================================ foreground land
     def _build_ground(self):
+        nz = self.nz_fixed
         col = np.zeros((H, W, 3))
         alpha = np.zeros((H, W), dtype=bool)
-        tex = self.nz_fixed.fbm(XX * 0.09, YY * 0.14, 4)
-        speck = self.nz_fixed(XX * 0.9 + 50, YY * 0.9)
+        land = np.zeros((H, W), dtype=bool)
+        topd = np.zeros((H, W))
+        edge_n = np.zeros((H, W))
         self.ground_top = {}
         for side, pts in (("L", self.LEFT), ("R", self.RIGHT)):
             for x in range(W):
@@ -501,229 +574,430 @@ class Scene:
                 if top >= H:
                     continue
                 self.ground_top[(side, x)] = top
-                ys = np.arange(top, H)
-                d = ys - top
-                g = tex[ys, x]
-                idx = np.clip((g - 0.12) * 5.0 - d * 0.04, 0, 3.99).astype(int)
-                c = np.array([GRASS[i] for i in idx], dtype=float)
-                c[d == 0] = GRASS[4] if hsh(x, 1) > 0.5 else GRASS[3]
-                c[d == 1] = GRASS[3]
-                c[speck[ys, x] > 0.78] *= 0.78
-                strokes = np.array([hsh(x, (yy + (x % 3)) // 3, 17) > 0.86 for yy in ys])
-                c[strokes] = c[strokes] * 1.18
-                c *= (1 - np.clip(d, 0, 60) * 0.004)[:, None]
+                land[top:, x] = True
+                topd[top:, x] = np.arange(H - top)
                 ya = self.curve(pts, min(W - 1, x + 1))
                 yb = self.curve(pts, max(0, x - 1))
                 slope = (ya if ya is not None else top) - (yb if yb is not None else top)
-                n = np.clip(slope * 0.35 * self.lx + 0.15, -1, 1) * np.exp(-d / 10)
-                col[ys, x] = self.light(c, n)
-                alpha[ys, x] = True
-        # wet rocks along each waterline
-        for side, sgn in (("L", 1), ("R", -1)):
-            for y in range(HOR, H):
-                xs_ = [x for (s, x), top in self.ground_top.items() if s == side and top <= y]
-                if not xs_:
-                    continue
-                xe = max(xs_) if sgn > 0 else min(xs_)
-                for k in range(4):
-                    xx = xe - sgn * k
-                    if 0 <= xx < W and alpha[y, xx]:
-                        sh = STONE[1] if hsh(xx, y) > 0.5 else STONE[0]
-                        col[y, xx] = self.light(sh, 0.3 * self.lx * sgn) * (0.85 if k == 0 else 1.0)
-        # stones on the left bank
-        for (sx, sy, rr) in ((98, 143, 3.2), (103, 144, 2.2), (20, 138, 2.5)):
-            for dy in range(-4, 2):
-                for dx in range(-4, 5):
-                    if math.hypot(dx, dy * 1.4) <= rr:
-                        n = (dx * self.lx - dy) / rr * 0.5
-                        col[sy + dy, sx + dx] = self.light(STONE[2] if n > 0.2 else STONE[1], n)
-                        alpha[sy + dy, sx + dx] = True
-        self.gcol, self.galpha = col, alpha
-        self.flowers = []
-        for (s, x), top in self.ground_top.items():
-            r = hsh(x, 33 if s == "L" else 34)
-            if s == "L" and 4 <= x <= 120 and r > 0.9:
-                self.flowers.append((x, top - 1, r))
-            if s == "R" and 284 <= x <= 396 and not 312 <= x <= 360 and r > 0.92:
-                self.flowers.append((x, top - 1, r))
+                edge_n[top:, x] = slope
+        ys, xs = np.nonzero(land)
+        z = CAM_H * FOC / (ys - HY)
+        gx = (xs - W / 2) * z / FOC
+        p = (ys - HY) / (H - HY)
+        d = topd[ys, xs]
 
+        # grass colour: large patches, clumps, then pixel blades that lengthen toward the camera
+        patch = nz.fbm(gx * 0.06 + 300, z * 0.06, 3)
+        clump = nz.fbm(gx * 0.5 + 500, z * 0.5, 3)
+        stops = [0.30, 0.42, 0.54, 0.66]
+        greens = [(34, 72, 48), (50, 100, 58), (92, 140, 70), (138, 146, 80)]
+        alb = np.stack([np.interp(patch, stops, [g[i] for g in greens]) for i in range(3)], axis=1)
+        alb *= (0.78 + 0.44 * clump)[:, None]
+        Lb = np.maximum(2, (1.5 + 4 * p)).astype(int)
+        off = (vhash(xs, 0, 5) * 9).astype(int)
+        cell = (ys + off) // Lb
+        rb = vhash(xs, cell, 6)
+        tip = ((ys + off) % Lb) == 0
+        alb[rb > 0.83] *= 1.2
+        alb[(rb > 0.83) & tip] *= 1.12
+        alb[rb < 0.12] *= 0.74
+
+        # petals fallen under the tree, and its shade by day
+        tbx, tby = self.TREE_BASE
+        tz = CAM_H * FOC / (tby - HY)
+        tgx = (tbx - W / 2) * tz / FOC
+        dd = np.hypot((gx - tgx) / 30.0, (z - tz) / 26.0)
+        dens = 0.5 * np.exp(-dd * dd * 1.2)
+        pet = vhash(xs, ys, 9) < dens * 0.55
+        pink = np.where((vhash(xs, ys, 10) > 0.5)[:, None], np.array(PINK[3], float), np.array(PINK[4], float))
+        alb[pet] = pink[pet]
+        flower = (vhash(xs, ys, 11) < 0.012) & ~pet & (d > 1)
+        fcol = np.array([(250, 246, 230), (255, 222, 110), (236, 150, 190)], dtype=float)
+        alb[flower] = fcol[(vhash(xs, ys, 12)[flower] * 3).astype(int)]
+
+        # light: gentle undulation + the bank's lip catching light
+        u0 = nz.fbm(gx * 0.05 + 700, z * 0.05, 3)
+        du_dx = (nz.fbm((gx + 1) * 0.05 + 700, z * 0.05, 3) - u0)
+        du_dz = (nz.fbm(gx * 0.05 + 700, (z + 1) * 0.05, 3) - u0)
+        n = np.clip(-du_dx * 18 * self.lx + du_dz * 10 + 0.1, -1, 1)
+        n += np.clip(edge_n[ys, xs] * 0.25 * self.lx, -0.6, 0.6) * np.exp(-d / 5)
+        n[d == 0] += 0.5
+        n[d == 1] += 0.25
+        c = self.light(alb, np.clip(n, -1, 1))
+        ao = 0.55 + 0.45 * np.clip(np.hypot((gx - tgx) / 6.0, (z - tz) / 5.0), 0, 1)
+        sh = np.exp(-((gx - tgx - 6) / 40.0) ** 2 - ((z - tz + 4) / 16.0) ** 2) * 0.35 * self.direct
+        c *= (ao * (1 - sh))[:, None]
+        c *= (1 - 0.22 * p ** 2)[:, None]             # foreground falls into shadow: depth
+        col[ys, xs] = c
+        alpha[ys, xs] = True
+
+        # boulders at the water's edge, half in the lake
+        r = random.Random(4)
+        for (bx, by, br) in ((116, 142, 4.5), (124, 145, 3.0), (145, 156, 5.0), (153, 162, 2.6),
+                             (163, 177, 3.6), (287, 165, 4.2), (279, 171, 3.0), (272, 181, 4.4)):
+            for yy in range(int(by - br), int(by + 2)):
+                for xx in range(int(bx - br * 1.4) - 1, int(bx + br * 1.4) + 2):
+                    ex, ey = (xx - bx) / (br * 1.35), (yy - by) / br
+                    rr = ex * ex + ey * ey + (r.random() - 0.5) * 0.12
+                    if rr > 1 or not (0 <= xx < W and 0 <= yy < H):
+                        continue
+                    nn = clamp((ex * self.lx - ey) * 0.8 + 0.1, -1, 1)
+                    base = np.array(STONE[2] if nn > 0.35 else STONE[1] if nn > -0.2 else STONE[0], float)
+                    if ey < -0.45 and hsh(xx, yy, 41) > 0.35:
+                        base = np.array((70, 96, 58), float)          # moss on the crown
+                    if yy >= by:
+                        base *= 0.7                                    # wet foot
+                    col[yy, xx] = self.light(base, nn)
+                    alpha[yy, xx] = True
+        self.gcol, self.galpha = col, alpha
+        self.land = land
+
+        # reeds along both banks
+        self.reeds = []
+        for (x0, x1, side) in ((128, 172, "L"), (262, 292, "R")):
+            for x in range(x0, x1):
+                top = self.ground_top.get((side, x))
+                if top is None or hsh(x, 51) > 0.42:
+                    continue
+                self.reeds.append((x, top, 5 + int(hsh(x, 52) * 9), hsh(x, 53) * TAU, hsh(x, 54) > 0.6))
+        self.flowers = []
+
+    # ================================================================ cottage, dock, lanterns
     def _build_cabin(self):
-        """Log cabin, dock and lantern into the ground layer."""
         col, alpha = self.gcol, self.galpha
         lx = self.lx
 
-        def put(x, y, c, n=0.0):
-            if 0 <= x < W and 0 <= y < H:
-                col[y, x] = self.light(c, n)
-                alpha[y, x] = True
+        def poly(pts):
+            im = Image.new("L", (W, H), 0)
+            ImageDraw.Draw(im).polygon(pts, fill=1)
+            return np.array(im, dtype=bool)
 
-        x0, base, w, hgt = 316, 151, 40, 19
-        for y in range(base - hgt, base):
-            k = (base - 1 - y) % 3
-            for x in range(x0, x0 + w):
-                c = LOG[2] if k == 2 else LOG[1] if k == 1 else LOG[0]
-                if hsh(x // 5, y // 3, 4) > 0.8:
-                    c = tuple(v * 0.88 for v in c)
-                put(x, y, c, 0.15 * lx)
-            for x in (x0 - 1, x0 + w):
-                put(x, y, LOG[2] if k == 1 else LOG[0], 0.3)
-        # gable roof
-        peak = base - hgt - 15
-        cx = x0 + w / 2
-        for y in range(peak, base - hgt + 1):
-            half = (y - peak) / 15 * (w / 2 + 4)
-            for x in range(int(cx - half), int(cx + half) + 1):
-                row = (y - peak) % 3
-                left = x < cx
-                n = (-lx if left else lx) * 0.6
-                lit_side = (left and lx < 0) or (not left and lx > 0)
-                c = ROOF[0] if row == 0 else ROOF[2] if lit_side else ROOF[1]
-                if abs(x - (cx - half)) < 1 or abs(x - (cx + half)) < 1:
-                    c = ROOF[0]
-                put(x, y, c, n)
+        def line(p0, p1, width=1):
+            im = Image.new("L", (W, H), 0)
+            ImageDraw.Draw(im).line([p0, p1], fill=1, width=width)
+            return np.array(im, dtype=bool)
+
+        def paint(mask, base, n=0.0):
+            ys, xs = np.nonzero(mask)
+            if not len(ys):
+                return
+            b = np.asarray(base, dtype=float)
+            b = b[ys, xs] if b.ndim == 3 else np.broadcast_to(b, (len(ys), 3))
+            nn = np.asarray(n, dtype=float)
+            nn = nn[ys, xs] if nn.ndim == 2 else np.full(len(ys), float(nn))
+            col[ys, xs] = self.light(b, nn)
+            alpha[ys, xs] = True
+
+        WOOD = np.array([(70, 46, 34), (104, 70, 48), (132, 92, 62), (158, 116, 80)], dtype=float)
+        RF = np.array([(84, 38, 40), (124, 52, 48), (156, 70, 58), (186, 96, 74)], dtype=float)
+        n_front = -lx * 0.55 + 0.05
+        n_side = lx * 0.55 - 0.12
+        X, Y = XX, YY
+
+        # foundation stones, down to wherever the ground is
+        found = np.zeros((H, W), dtype=bool)
+        for x in range(304, 366):
+            top = self.ground_top.get(("R", x), 152)
+            yb = 151 if x <= 331 else 151 - (x - 331) * 3 / 33
+            found[int(yb) - 2:top + 1, x] = True
+        stone = np.where(((X + (Y // 2) * 3) % 5 == 0) | (Y % 2 == 0), 0.8, 1.0)
+        paint(found, np.array(STONE[1])[None, None] * stone[..., None], np.where(X <= 331, n_front, n_side))
+
+        # side wall (logs) receding to the right
+        side = poly([(331, 135.5), (364, 132.5), (364, 148), (331, 151)])
+        top_s = 135.5 - (X - 331) * 3 / 33
+        bot_s = 151 - (X - 331) * 3 / 33
+        v = np.clip((Y - top_s) / np.maximum(1, bot_s - top_s), 0, 0.999)
+        k = (v * 8).astype(int)
+        seam = ((v * 8) % 1) < 0.2
+        wood = WOOD[2][None, None] * (0.9 + 0.2 * vhash(X // 6, k, 3))[..., None]
+        wood = np.where(seam[..., None], WOOD[0], wood)
+        eave_sh = np.where(v < 0.16, -0.5, 0.0)
+        paint(side, wood, n_side + eave_sh)
+        ends = np.zeros((H, W), dtype=bool)
+        for i in range(8):                                   # round log ends at the corner
+            yc = 135.5 + (i + 0.5) * (151 - 135.5) / 8
+            ends |= (np.abs(X - 331.5) <= 1) & (np.abs(Y - yc) <= 0.6)
+        paint(ends & side, WOOD[3], n_front)
+
+        # front gable wall (vertical planks)
+        front = poly([(306, 135), (331, 135), (331, 151), (306, 151)]) | poly([(306, 135), (331, 135), (318.5, 122)])
+        plank = (X - 306) // 3
+        pk = vhash(plank, 0, 7)
+        fw = WOOD[2][None, None] * (0.88 + 0.22 * pk)[..., None]
+        fw = np.where(((X - 306) % 3 == 0)[..., None], WOOD[1], fw)
+        paint(front, fw, n_front)
+        under = line((318.5, 123), (305, 137), 2) & front   # shadow under the left barge board
+        paint(under, WOOD[0], -0.6)
+
+        # roof: side plane with shingle rows, then barge boards and ridge
+        roof = poly([(318.5, 120), (351, 117), (368, 131.5), (335.5, 134.5)])
+        s = np.clip(((X - 318.5) * 14.5 + (Y - 120) * 17) / (17 ** 2 + 14.5 ** 2), 0, 0.999)
+        rowi = (s * 7).astype(int)
+        tab = vhash((X + rowi * 2) // 3, rowi, 9)
+        rf = RF[2][None, None] * (0.86 + 0.24 * tab)[..., None]
+        rf = np.where((((s * 7) % 1) > 0.78)[..., None], RF[0], rf)
+        moss = (self.nz_fixed(X * 0.4 + 7, Y * 0.4) > 0.74) & (rowi >= 4)
+        rf = np.where(moss[..., None], np.array((86, 104, 62)), rf)
+        paint(roof, rf, 0.3 + 0.35 * lx)
+        paint(line((318.5, 120), (351, 117), 1), RF[3], 0.6)
+        paint(line((318.5, 120), (301, 137.5), 2), RF[1], n_front + 0.2)
+        paint(line((318.5, 120), (336, 135), 2), RF[1], n_front + 0.2)
+        paint(line((302, 138), (306, 138), 1), RF[0], 0)
+
         # chimney
-        self.chimney = (x0 + w - 9, peak - 3)
-        for y in range(peak - 2, peak + 9):
-            for x in range(x0 + w - 11, x0 + w - 7):
-                put(x, y, STONE[2] if (x + y // 2) % 3 == 0 else STONE[1], 0.3 * lx)
-        # door
-        for y in range(base - 12, base):
-            for x in range(x0 + 6, x0 + 13):
-                c = LOG[0] if x in (x0 + 6, x0 + 12) or y == base - 12 else (70, 44, 28)
-                put(x, y, c)
-        put(x0 + 11, base - 6, (210, 180, 90), 0.5)
-        # window frames (glass drawn per frame)
+        ch = poly([(352, 106), (358, 106), (358, 123), (352, 124)])
+        chs = np.where(((X + (Y // 2) * 2) % 4 == 0) | (Y % 2 == 0), 0.82, 1.0)
+        paint(ch, np.array(STONE[2])[None, None] * chs[..., None], lx * 0.5)
+        paint(poly([(351, 105), (359, 105), (359, 106), (351, 106)]), STONE[0], 0.4)
+        self.chimney = (355, 104)
+
+        # door, porch lamp, windows with frames and flower boxes
+        door = poly([(314, 140), (322, 140), (322, 151), (314, 151)])
+        paint(door, WOOD[1], n_front - 0.3)
+        paint(door & ((X == 314) | (X == 322) | (Y == 140)), WOOD[0], 0)
+        paint(door & (X == 318) & (Y > 141), WOOD[0], 0)
+        paint((X == 320) & (Y == 146), (220, 186, 96), 0.6)
+        paint((X == 325) & (Y >= 139) & (Y <= 140), (40, 34, 34), 0)
+        self.door_lamp = (325, 141)
         self.windows = []
-        for wx in (x0 + 18, x0 + 29):
-            wy = base - 13
-            for y in range(wy - 1, wy + 8):
-                for x in range(wx - 1, wx + 8):
-                    put(x, y, LOG[0])
-            self.windows.append((wx, wy, 7, 7))
-        for x in range(x0 + 4, x0 + 15):
-            put(x, base, STONE[1], 0.2)
-        # dock
+        for (wx, wy) in ((338, 138), (352, 137), (316, 126)):
+            ww, wh = (6, 6) if wy > 130 else (5, 4)
+            frame = (X >= wx - 1) & (X <= wx + ww) & (Y >= wy - 1) & (Y <= wy + wh)
+            paint(frame, WOOD[0], 0)
+            if wy > 130:
+                paint((X >= wx - 2) & (X <= wx + ww + 1) & (Y == wy + wh + 1), WOOD[3], 0.4)
+                box = (X >= wx - 1) & (X <= wx + ww) & (Y == wy + wh + 2)
+                paint(box, WOOD[1], 0.0)
+                fl = ((Y == wy + wh + 2) | (Y == wy + wh + 1)) & (X >= wx) & (X <= wx + ww - 1) & (vhash(X, Y, 13) > 0.55)
+                paint(fl, (236, 96, 120), 0.4)
+            self.windows.append((wx, wy, ww, wh))
+
+        # woodpile against the side wall
+        for i, (cx, cy) in enumerate(((367, 147), (370, 147), (373, 147), (368.5, 145), (371.5, 145), (370, 143))):
+            m = np.hypot(X - cx, Y - cy) <= 1.3
+            paint(m, WOOD[3] if i % 2 else WOOD[2], 0.3)
+            paint((np.abs(X - cx) < 0.5) & (np.abs(Y - cy) < 0.5), WOOD[1], 0)
+
+        # stepping stones from the door to the dock
+        for (sx, sy) in ((316, 153), (309, 155), (302, 157)):
+            paint(((X - sx) / 2.6) ** 2 + ((Y - sy) / 1.1) ** 2 <= 1, STONE[2], 0.4)
+
+        # dock: planks with gaps, a dark side face, posts
         dy = 158
-        for x in range(236, 296):
-            put(x, dy, LOG[2] if (x // 4) % 2 else LOG[1], 0.4)
-            put(x, dy + 1, LOG[0])
-        self.posts = [238, 252, 266, 280]
+        for x in range(236, 300):
+            if x % 5 == 4:
+                paint((X == x) & (Y == dy), WOOD[0], 0)
+            else:
+                paint((X == x) & (Y == dy), WOOD[3] if (x // 5) % 2 else WOOD[2], 0.5)
+            paint((X == x) & (Y == dy + 1), WOOD[0], -0.3)
+        self.posts = [238, 252, 266, 280, 294]
         for x in self.posts:
-            for y in range(dy + 2, dy + 9):
-                put(x, y, (60, 40, 28))
+            paint((X == x) & (Y >= dy + 2) & (Y <= dy + 8), (56, 40, 30), 0)
         # lantern post at the dock end
         self.lantern = (240, dy - 11)
-        for y in range(dy - 9, dy):
-            put(240, y, (60, 44, 32))
+        paint((X == 240) & (Y >= dy - 9) & (Y < dy), (60, 44, 32), 0)
         for (ddx, ddy) in ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1), (0, -2)):
-            put(240 + ddx, dy - 11 + ddy, (40, 36, 36))
+            paint((X == 240 + ddx) & (Y == dy - 11 + ddy), (40, 36, 36), 0)
 
-    # ---- tree
+    def _build_water_details(self):
+        g = self.galpha
+        near = np.zeros_like(g)
+        near[:-1] |= g[1:]
+        near[:, :-1] |= g[:, 1:]
+        near[:, 1:] |= g[:, :-1]
+        m = ~g & near & (YY >= HOR + 1) & ~((YY <= 162) & (XX >= 233) & (XX <= 301))
+        self.shore_foam = np.nonzero(m)
+        self.pads = []
+        for (px_, py_, fl) in ((178, 188, True), (186, 194, False), (173, 197, False), (192, 184, False),
+                               (199, 196, True), (208, 191, False)):
+            if not g[py_, px_]:
+                self.pads.append((px_, py_, int(2 + 3 * (py_ - HOR) / (H - HOR)), fl))
+
+    # ================================================================ the old cherry tree
     def _build_tree(self):
-        r = random.Random(21)
-        self.tree_base = (66, 139)
-        segs, tips = [], []
+        r = random.Random(8)
+        nz = self.nz_fixed
+        self.tree_base = self.TREE_BASE
+        segs = []                     # x0, y0, x1, y1, th0, th1
+
+        def seg(x0, y0, x1, y1, t0, t1):
+            segs.append((x0, y0, x1, y1, t0, t1))
 
         def grow(x, y, ang, ln, th, depth):
-            x1, y1 = x + math.cos(ang) * ln, y + math.sin(ang) * ln
-            segs.append((x, y, x1, y1, th))
-            if depth == 0 or ln < 4:
+            a2 = ang + r.uniform(-0.22, 0.22)
+            if math.sin(a2) > -0.15:                    # old limbs reach out, never down
+                a2 -= 0.25
+            x1, y1 = x + math.cos(a2) * ln, y + math.sin(a2) * ln
+            seg(x, y, x1, y1, th, max(0.8, th * 0.74))
+            if depth == 0:
                 tips.append((x1, y1))
                 return
-            n = 2 if r.random() < 0.65 else 3
+            n = 2 if r.random() < 0.6 else 3
             for i in range(n):
-                s = r.uniform(0.3, 0.62)
-                a = ang + (s if i == 0 else -s if i == 1 else r.uniform(-0.15, 0.15))
-                grow(x1, y1, a, ln * r.uniform(0.68, 0.8), max(1.0, th * 0.66), depth - 1)
-            if depth <= 3:
+                sp = r.uniform(0.35, 0.7)
+                a = a2 + (sp if i == 0 else -sp if i == 1 else r.uniform(-0.2, 0.2))
+                grow(x1, y1, a, ln * r.uniform(0.68, 0.84), max(0.8, th * 0.7), depth - 1)
+            if depth <= 2:
                 tips.append((x1, y1))
 
-        grow(*self.tree_base, -math.pi / 2 - 0.06, 26, 9, 6)
-        lx = self.lx
+        tips = []
+        bx, by = self.tree_base
+        # roots flaring over the ground
+        for (ex, ey, t0) in ((58, 144, 5), (68, 146, 4), (104, 146, 4), (112, 143, 5), (92, 147, 3)):
+            mx, my = (bx + ex) / 2, (by + ey) / 2 - 1.5
+            seg(bx, by - 2, mx, my, t0 + 2, t0)
+            seg(mx, my, ex, ey, t0, 1.2)
+        # a thick, twisting trunk
+        seg(bx, by, bx - 3, by - 12, 15, 13)
+        seg(bx - 3, by - 12, bx - 1, by - 24, 13, 11)
+        fx, fy = bx - 1, by - 24
+        limbs = [((34, 98), 9, 6.0, 4), ((58, 76), 8, 5.0, 4), ((100, 72), 8, 5.0, 4),
+                 ((146, 100), 8.5, 5.5, 4), ((84, 62), 7, 4.5, 3), ((16, 112), 6, 4.0, 3),
+                 ((170, 112), 6, 4.0, 3)]
+        for (ex, ey), t0, t1, dep in limbs:
+            sx, sy = fx, fy
+            if ex < 30 or ex > 160:               # long low limbs branch off the big ones
+                sx, sy = (fx + (34 if ex < 30 else 146)) / 2, (fy + (98 if ex < 30 else 100)) / 2
+            mx = (sx + ex) / 2 + r.uniform(-4, 4)
+            my = (sy + ey) / 2 - abs(ex - sx) * 0.12
+            seg(sx, sy, mx, my, t0, (t0 + t1) / 2)
+            seg(mx, my, ex, ey, (t0 + t1) / 2, t1)
+            ang = math.atan2(ey - my, ex - mx)
+            grow(ex, ey, ang, 9, t1 * 0.8, dep - 1)
+            grow(mx, my, ang - 0.7 * (1 if ex > fx else -1), 8, t1 * 0.6, 2)
+
+        # ---- bark pixels: cylinder shading, fissures, moss on top of the big limbs
+        Ls = np.array([self.lx, -0.7])
+        Ls /= np.linalg.norm(Ls)
         pix = {}
-        for (x0, y0, x1, y1, th) in segs:
-            L = max(abs(x1 - x0), abs(y1 - y0))
-            steps = int(L * 2) + 1
-            nxv, nyv = (y1 - y0), -(x1 - x0)
-            nl = math.hypot(nxv, nyv) or 1
-            nxv, nyv = nxv / nl, nyv / nl
-            rad = th / 2
-            R = int(math.ceil(rad))
+        for si, (x0, y0, x1, y1, t0, t1) in enumerate(segs):
+            Lg = math.hypot(x1 - x0, y1 - y0) or 1
+            tx, ty = (x1 - x0) / Lg, (y1 - y0) / Lg
+            nxv, nyv = -ty, tx
+            steps = int(Lg * 2) + 1
             for i in range(steps + 1):
                 f = i / steps
                 cx, cy = x0 + (x1 - x0) * f, y0 + (y1 - y0) * f
-                for dy in range(-R, R + 1):
-                    for dx in range(-R, R + 1):
-                        if dx * dx + dy * dy > rad * rad + 0.35:
+                rad = (t0 + (t1 - t0) * f) / 2
+                R = int(math.ceil(rad))
+                for ddy in range(-R, R + 1):
+                    for ddx in range(-R, R + 1):
+                        if ddx * ddx + ddy * ddy > rad * rad + 0.3:
                             continue
-                        px, py = int(round(cx + dx)), int(round(cy + dy))
-                        u = (dx * nxv + dy * nyv) / max(rad, 0.5)
-                        n = clamp(u * (1 if nxv < 0 else -1) * lx * 0.9 + 0.1, -1, 1) if th > 1.5 else 0.0
-                        bark = 0.82 if hsh(px, py // 2, 8) > 0.72 else 1.0
-                        pix[(px, py)] = (np.array(BARK) * bark, n)
-        bx, by = self.tree_base
-        for dx in range(-8, 9):
-            hh = int(max(0, 3 - abs(dx) * 0.45))
-            for j in range(hh + 1):
-                pix[(bx + dx, by - j)] = (np.array(BARK) * (0.9 if dx * lx < 0 else 1.05), 0.0)
-        ks = list(pix)
-        self.trunk_x = np.array([k[0] for k in ks], dtype=float)
-        self.trunk_y = np.array([k[1] for k in ks], dtype=float)
-        self.trunk_c = np.array([self.light(pix[k][0], pix[k][1]) for k in ks])
+                        px_, py_ = int(round(cx + ddx)), int(round(cy + ddy))
+                        u = (ddx * nxv + ddy * nyv) / max(rad, 0.5)
+                        pix[(px_, py_)] = (u, f * Lg, rad, nxv, nyv, si)
+        BK = [(46, 36, 34), (70, 54, 48), (98, 76, 64), (128, 102, 84)]
+        tx_, ty_, tc_ = [], [], []
+        for (px_, py_), (u, along, rad, nxv, nyv, si) in pix.items():
+            facing = (nxv * Ls[0] + nyv * Ls[1]) * u
+            n = clamp(facing * 0.9 + 0.05 - 0.35 * (1 - math.sqrt(max(0, 1 - u * u))), -1, 1)
+            lv = clamp(int((n + 1) * 1.9), 0, 3)
+            c = np.array(BK[lv], dtype=float)
+            if rad > 1.6:
+                fis = nz(along * 0.35 + si * 7.1, u * rad * 1.3 + si * 3.3)
+                if fis > 0.64:
+                    c = np.array(BK[0], float)
+                elif fis < 0.2:
+                    c *= 1.1
+                up = -(nyv * u)
+                if rad > 2.5 and up > 0.35 and nz(along * 0.2 + 40, px_ * 0.2) > 0.55:
+                    c = np.array((72, 96, 56), float) * (1.0 + 0.2 * up)
+            tx_.append(px_)
+            ty_.append(py_)
+            tc_.append(self.light(c, n * 0.6))
+        for (kx, ky) in ((82, 128), (85, 134), (80, 122)):          # knots
+            for ddy in range(-2, 3):
+                for ddx in range(-1, 2):
+                    if (kx + ddx, ky + ddy) in pix:
+                        tx_.append(kx + ddx)
+                        ty_.append(ky + ddy)
+                        edge = abs(ddy) == 2 or abs(ddx) == 1
+                        tc_.append(self.light(BK[2] if edge else BK[0], 0))
+        self.trunk_x = np.array(tx_, dtype=float)
+        self.trunk_y = np.array(ty_, dtype=float)
+        self.trunk_c = np.array(tc_)
 
-        clusters = []
-        for (tx, ty) in tips:
-            for _ in range(2):
-                clusters.append((tx + r.uniform(-3, 3), ty + r.uniform(-3, 2), r.uniform(4.0, 7.0)))
-        for (x0, y0, x1, y1, th) in segs:
-            if th <= 3.5 and r.random() < 0.6:
-                clusters.append(((x0 + x1) / 2 + r.uniform(-2, 2), (y0 + y1) / 2 + r.uniform(-2, 2),
-                                 r.uniform(4.0, 6.0)))
-        clusters.sort(key=lambda c: -c[1])
-        ox_l, oy_l, col_l, cid_l = [], [], [], []
-        for ci, (cx, cy, rad) in enumerate(clusters):
-            R = int(rad) + 1
-            for dy in range(-R, R + 1):
-                for dx in range(-R, R + 1):
-                    d = math.hypot(dx, dy * 1.12) / rad
-                    nn = hsh(dx, dy, ci * 31 + 7)
-                    if d > 1 - 0.25 * nn:
-                        continue
-                    shade = (dx * lx - dy * 0.9) / (rad * 1.2) + 0.45 - 0.45 * d + 0.3 * (nn - 0.5)
-                    idx = int(clamp((shade + 0.25) * 4.2, 0, 5))
-                    ox_l.append(dx)
-                    oy_l.append(dy)
-                    col_l.append(self.bloom(PINK[idx], shade * 0.5))
-                    cid_l.append(ci)
+        # ---- canopy: a density field of blossom clumps with fluffy, broken edges
+        blobs = []
+        for (tx0, ty0) in tips:
+            blobs.append((tx0 + r.uniform(-2, 2), ty0 + r.uniform(-3, 1), r.uniform(5.5, 8.5)))
+        for (x0, y0, x1, y1, t0, t1) in segs:
+            if y1 < by - 26 and (t1 <= 4.5 and r.random() < 0.55 or t1 > 4.5):
+                blobs.append(((x0 + x1) / 2 + r.uniform(-3, 3), (y0 + y1) / 2 + r.uniform(-4, 1),
+                              r.uniform(6, 9)))
+        for (ex, ey), *_ in limbs:
+            blobs.append((ex + r.uniform(-4, 4), ey - 5, r.uniform(9, 12)))
+        for i in range(len(limbs)):
+            for j in range(i + 1, len(limbs)):
+                (ax, ay), (bx2, by2) = limbs[i][0], limbs[j][0]
+                if abs(ax - bx2) < 50 and min(ay, by2) < 100:
+                    blobs.append(((ax + bx2) / 2, (ay + by2) / 2 - 4, r.uniform(9, 12)))
+        bxs = np.array([b[0] for b in blobs])
+        bys = np.array([b[1] for b in blobs])
+        brs = np.array([b[2] for b in blobs])
+        x0b, x1b = int(max(0, (bxs - brs * 1.6).min())), int(min(W, (bxs + brs * 1.6).max()))
+        y0b, y1b = int(max(0, (bys - brs * 1.6).min())), int(min(H, (bys + brs * 1.6).max()))
+        gy, gx = np.mgrid[y0b:y1b, x0b:x1b].astype(float)
+        dn = np.hypot(gx[..., None] - bxs, (gy[..., None] - bys) * 1.1) / brs     # (h, w, nblobs)
+        D = np.exp(-dn ** 2).sum(-1)
+        cid = np.argmin(dn, axis=-1)
+        brk = (0.42 * (nz.fbm(gx * 0.09 + 5, gy * 0.09 + 9, 3) - 0.5) + 0.34 * (nz(gx * 0.45, gy * 0.45) - 0.5)
+               + 0.22 * (vhash(gx, gy, 78) - 0.5))
+        can = (D + brk) > 0.42
+        hole = (nz(gx * 0.28 + 60, gy * 0.28 + 20) < 0.2) & (D < 1.1)
+        can &= ~hole
+
+        ccx, ccy, ccr = bxs[cid], bys[cid], brs[cid]
+        ddx, ddy = (gx - ccx) / ccr, (gy - ccy) / ccr
+        nzc = np.sqrt(np.clip(1 - ddx ** 2 - ddy ** 2, 0, 1))
+        Lc = np.array([self.lx * 0.7, -0.75, 0.55])
+        Lc /= np.linalg.norm(Lc)
+        lam = ddx * Lc[0] + ddy * Lc[1] + nzc * Lc[2]
+        ys_c = gy[can]
+        ytop, ybot = ys_c.min(), ys_c.max()
+        dome = 0.35 - 0.75 * (gy - ytop) / max(1, ybot - ytop) + 0.2 * self.lx * (gx - bx) / 90
+        flo = 0.6 * (nz(gx * 0.9 + 3, gy * 0.9 + 7) - 0.5) + 0.4 * (vhash(gx, gy, 77) - 0.5)
+        shade = 0.6 * lam + dome + 0.55 * flo + 0.45 * np.clip(D - 1.3, -0.9, 0.3)   # hollows between clumps
+        below = np.roll(can, -2, axis=0)
+        shade = np.where(can & ~below, shade - 0.3, shade)                                  # canopy underside
+        idx = np.clip((shade + 0.6) * 3.0 + (BAYER[y0b:y1b, x0b:x1b] - 0.5) * 0.9, 0, 5).astype(int)
+
+        cy_, cx_ = np.nonzero(can)
+        ci = cid[cy_, cx_]
+        order = np.argsort(bys[ci], kind="stable")
+        cy_, cx_, ci = cy_[order], cx_[order], ci[order]
+        X_ = cx_ + x0b
+        Y_ = cy_ + y0b
+        pal = np.array([self.bloom(c, 0.0) for c in PINK])
+        self.cl_cx, self.cl_cy = bxs, bys
         rr = random.Random(3)
-        self.cl_ph = np.array([rr.random() * TAU for _ in clusters])
-        self.cl_cy = np.array([c[1] for c in clusters])
-        self.cl_cx = np.array([c[0] for c in clusters])
-        self.bl_cid = np.array(cid_l)
-        self.bl_ox = np.array(ox_l, dtype=float)
-        self.bl_oy = np.array(oy_l, dtype=float)
-        self.bl_c = np.array(col_l)
-        self.bl_shadow = self.bloom(PINK[0], -0.6) * 0.8
-        self._build_lanterns(clusters)
-        self.clusters = clusters
-        self.tree_h = self.tree_base[1] - min(c[1] - c[2] for c in clusters)
+        self.cl_ph = np.array([rr.random() * TAU for _ in blobs])
+        self.bl_cid = ci
+        self.bl_ox = X_ - bxs[ci]
+        self.bl_oy = Y_ - bys[ci]
+        self.bl_c = pal[idx[cy_, cx_]]
+        self.bl_shadow = self.bloom(PINK[0], -0.6) * 0.75
+        self.clusters = blobs
+        self.canopy_bottom = {}
+        for x, y in zip(X_, Y_):
+            if y > self.canopy_bottom.get(x, -1):
+                self.canopy_bottom[x] = y
+        self.tree_h = by - ytop
+        self._build_lanterns()
 
-    def _build_lanterns(self, clusters):
+    def _build_lanterns(self):
         bx = self.tree_base[0]
-        low = sorted(clusters, key=lambda c: -(c[1] + c[2]))
+        cand = sorted(((y, x) for x, y in self.canopy_bottom.items()
+                       if abs(x - bx) > 12 and 10 < x < 175), reverse=True)
         picks = []
-        for (cx, cy, rad) in low:
-            if abs(cx - bx) < 8 or cx < 8 or cx > 140:
-                continue
-            if all(abs(cx - p[0]) >= 15 for p in picks):
-                picks.append((cx, cy, rad))
-            if len(picks) == 4:
+        for y, x in cand:
+            if all(abs(x - px) >= 22 for px, _ in picks):
+                picks.append((x, y))
+            if len(picks) == 5:
                 break
-        self.lanterns = []
-        for i, (cx, cy, rad) in enumerate(picks):
-            x = int(round(cx))
-            top = int(round(cy + rad * 0.55))
-            self.lanterns.append((x, int(round(cy)), top + 2 + (i % 2) * 2, i))
+        self.lanterns = [(int(x), int(y) - 7, int(y) + 1 + (i % 2) * 3, i) for i, (x, y) in enumerate(picks)]
 
     def _lanterns(self, img, t):
         lit = self.dark > 0.2
@@ -763,7 +1037,7 @@ class Scene:
     def _build_grass(self):
         bx, by, bh, bph, bc0, bc1 = [], [], [], [], [], []
         for (side, x), top in self.ground_top.items():
-            if side == "R" and 312 <= x <= 360:
+            if side == "R" and 300 <= x <= 376:
                 continue
             if top >= H - 2:
                 continue
@@ -834,6 +1108,7 @@ class Scene:
         self._mist(img, t)
         img[self.galpha] = self.gcol[self.galpha]
         self._cabin_live(img, t)
+        self._reeds(img, t)
         self._grass(img, t)
         self._tree(img, t)
         self._lanterns(img, t)
@@ -884,57 +1159,96 @@ class Scene:
         img[y0:y1] = vmix(img[y0:y1], col, aq * cover)
 
     def _lake(self, img, t):
-        rows = H - HOR
+        nz = self.nz_fixed
         ys, xs = YY[HOR:], XX[HOR:]
-        d = ys - HOR
+        p = (ys - HOR) / (H - HOR)                  # 0 at the far shore, 1 at the camera
+        v = 60.0 / (ys - HY)                        # proportional to distance on the water
         o1 = loop_off(t, 1.0, 1, 0.0)
-        o2 = loop_off(t, 0.8, 2, 1.5)
-        n1 = self.nz_fixed(xs * 0.03 + o1[0], d * 0.42 + o1[1])
-        n2 = self.nz_fixed(xs * 0.09 + 30 - o2[0], d * 0.9 + 10 + o2[1])
-        dx = (n1 - 0.5) * (2.0 + d * 0.16) + (n2 - 0.5) * 2.0
-        sy = HOR - 1 - d + (n2 - 0.5) * 1.6
-        sxi = np.clip(np.round(xs + dx), 0, W - 1).astype(int)
-        syi = np.clip(np.round(sy), 0, HOR - 1).astype(int)
-        refl = img[syi, sxi]
-        deep = np.array(mix(self.sky_top, (6, 24, 38), 0.62)) * self.amb
-        fres = (0.80 - 0.42 * (d / rows))[..., None]
-        lake = refl * fres + deep * (1 - fres)
-        o3 = loop_off(t, 1.2, 1, 3.0)
-        hn = self.nz_fixed(xs * 0.13 + 60 + o3[0], d * 0.75 + o3[1])
-        hi = (hn > 0.72 - 0.06 * d / rows) & (d % 2 == 0)
-        lake = np.where(hi[..., None], vmix(lake, np.array(self.sky_hor) * 1.05, 0.35), lake)
-        lake = np.where((hn < 0.2)[..., None], lake * 0.86, lake)
+        o2 = loop_off(t, 0.7, 2, 1.3)
+        o3 = loop_off(t, 0.6, 3, 2.2)
+        sxk = 0.05 / (0.25 + p)                     # ripples stretch out as they come closer
+        xc = xs - W / 2                             # centred: ripples converge on the vanishing point
+        w1 = nz(xc * sxk + o1[0], v * 3.0 + o1[1])
+        w2 = nz(xc * sxk * 2.6 + 40 + o2[0], v * 7.0 + o2[1])
+        w3 = nz(xc * sxk * 6.0 + 80 + o3[0], v * 16.0 + o3[1])
+        wave = 0.55 * w1 + 0.3 * w2 + 0.15 * w3
+        dx = (w2 - 0.5) * (1.0 + 5.0 * p) + (w1 - 0.5) * 2.0
+        dy = (w1 - 0.5) * (0.6 + 2.6 * p)
+
+        # mirror the world above the far shoreline, softened by a short vertical smear
+        refl = np.zeros_like(ys)[..., None] * 0
+        for k, wgt in ((0, 0.5), (1, 0.3), (2, 0.2)):
+            syi = np.clip(np.round(2 * HOR - 1 - ys + dy - k * (0.5 + p)), 0, HOR - 1).astype(int)
+            sxi = np.clip(np.round(xs + dx), 0, W - 1).astype(int)
+            refl = refl + img[syi, sxi] * wgt
+        deep = np.array(mix(self.sky_top, (8, 34, 48), 0.6)) * self.amb
+        R = (0.9 - 0.55 * p ** 1.2)[..., None]       # Fresnel: far water mirrors, near water shows depth
+        lake = refl * R + deep * (1 - R)
+
+        # sky glints on ripple crests, dark troughs between them
+        crest = (wave > 0.64 - 0.05 * p) & ((ys.astype(int) % 2 == 0) | (p > 0.5))
+        lake = np.where(crest[..., None], vmix(lake, np.array(self.sky_hor) * 1.08, 0.3 + 0.15 * p), lake)
+        lake = np.where((wave < 0.33)[..., None], lake * 0.84, lake)
+
+        # sun / moon path: a soft column plus glittering sparks
         bodies = []
         if self.alt > -1:
-            bodies.append((self.sun_xy[0], self.sun_disc, 0.9))
+            bodies.append((self.sun_xy[0], self.sun_disc, 0.95))
         if self.moon_alt > 0 and self.night > 0.2:
-            bodies.append((self.moon_xy[0], (236, 234, 214), 0.7 * (0.4 + 0.6 * self.illum)))
+            bodies.append((self.moon_xy[0], (240, 238, 222), 0.8 * (0.45 + 0.55 * self.illum)))
         o4 = loop_off(t, 1.5, 2, 0.7)
         for bx, bc, strength in bodies:
-            width = 3 + d * 0.5
+            width = 2.5 + 26 * p
             dist = np.abs(xs - bx)
-            g = self.nz_fixed(xs * 0.5 + 90 + o4[0], d * 1.3 + o4[1])
-            m = (dist < width) & (g > 0.58 + 0.32 * dist / width)
+            lake = vmix(lake, bc, np.exp(-(dist / width) ** 2) * 0.16 * strength)
+            g = nz(xs * 0.55 + 90 + o4[0], v * 14 + o4[1])
+            m = (dist < width) & (g > 0.56 + 0.34 * dist / width)
             lake = np.where(m[..., None], vmix(lake, bc, strength), lake)
         img[HOR:] = lake
+
+        # light along the shore where water laps the banks and boulders
+        fm = self.shore_foam
+        if fm is not None:
+            fy, fx = fm
+            a = 0.25 + 0.35 * (nz(fx * 0.4 + o1[0] * 3, fy * 0.4 + o1[1] * 3) > 0.5)
+            blend(img, fy, fx, mix(self.sky_hor, (255, 255, 255), 0.35), a * clamp(self.amb.mean() * 1.4))
+
+        # lily pads near the left bank
+        for (px_, py_, pw, flower) in self.pads:
+            bob = 0.4 * math.sin(TAU * t / F + px_)
+            for yy in range(-1, 2):
+                for xx in range(-pw, pw + 1):
+                    if (xx / (pw + 0.5)) ** 2 + (yy / 1.5) ** 2 > 1:
+                        continue
+                    if xx == pw // 2 and yy <= 0:
+                        continue                                    # the notch
+                    c = (64, 118, 64) if yy < 0 else (40, 86, 50)
+                    blend(img, [py_ + yy + bob], [px_ + xx], self.light(c, 0.3 if yy < 0 else -0.2), 1.0)
+            if flower:
+                for (fx_, fy_, fc) in ((0, -2, PINK[4]), (-1, -1, PINK[3]), (1, -1, PINK[3]), (0, -1, (255, 230, 140))):
+                    blend(img, [py_ + fy_ + bob], [px_ + fx_], self.bloom(fc, 0.3), 1.0)
+
+        # dock: shadow on the water, wobbling post reflections
+        for x in range(236, 300):
+            blend(img, [160, 161], [x, x], (14, 18, 26), 0.45)
         for x in self.posts:
             for k in range(14):
                 y = 167 + k
-                wob = int(round((self.nz_fixed(k * 0.5 + o1[0], x * 0.1 + o1[1]) - 0.5) * 3))
+                wob = int(round((nz(k * 0.5 + o1[0], x * 0.1 + o1[1]) - 0.5) * 3))
                 blend(img, [y], [x + wob], (40, 30, 24), 0.55 * (1 - k / 14))
-        if self.dark > 0.2:
+        if self.dark > 0.2:     # the lantern's warm streak
             lxp, lyp = self.lantern
-            for y in range(162, H):
-                w = 1 + (y - 162) * 0.18
+            for y in range(161, H):
+                w = 1 + (y - 161) * 0.2
                 for x in range(int(lxp - w), int(lxp + w) + 1):
-                    if hsh(x, y, t // 2) > 0.5 + 0.4 * abs(x - lxp) / w:
-                        blend(img, [y], [x], LAMP, 0.7 * self.dark)
+                    if hsh(x, y, t // 2) > 0.45 + 0.45 * abs(x - lxp) / w:
+                        blend(img, [y], [x], LAMP, 0.75 * self.dark)
         if self.alt > 2:  # a fish jumps
             fx, fy = 206, 172
             if 16 <= t < 28:
-                p = (t - 16) / 12
-                x, y = fx + p * 10, fy - 13 * math.sin(math.pi * p)
-                ang = math.cos(math.pi * p)
+                q = (t - 16) / 12
+                x, y = fx + q * 10, fy - 13 * math.sin(math.pi * q)
+                ang = math.cos(math.pi * q)
                 body = [(0, 0), (1, -ang), (-1, ang), (2, -2 * ang)]
                 blend(img, [y + b[1] for b in body], [x + b[0] for b in body], (200, 210, 220), 0.95)
             if 26 <= t < 31:
@@ -949,6 +1263,19 @@ class Scene:
                 ang = np.linspace(0, TAU, n, endpoint=False)
                 blend(img, fy + 1 + np.sin(ang) * rr * 0.3, fx + 10 + np.cos(ang) * rr,
                       mix(self.sky_hor, (255, 255, 255), 0.4), fade)
+
+    def _reeds(self, img, t):
+        ph = TAU * t / F
+        for (x, top, h, p0, head) in self.reeds:
+            sway = 1.3 * math.sin(2 * ph + x * 0.09 + p0 * 0.3) + 0.5 * math.sin(3 * ph + p0)
+            for j in range(h):
+                f = (j + 1) / h
+                xx = x + sway * f ** 1.6
+                c = mix((40, 70, 40), (110, 140, 70), f)
+                blend(img, [top - 1 - j], [xx], self.light(c, 0.3 * self.lx), 1.0)
+            if head:
+                xx = x + sway
+                blend(img, [top - h - 1, top - h, top - h + 1], [xx, xx, xx], self.light((96, 62, 40), 0.2), 1.0)
 
     def _mist(self, img, t):
         if self.fog <= 0.02:
@@ -978,15 +1305,16 @@ class Scene:
                         img[y, x] = (np.array(LOG[0]) * self.amb if mull
                                      else sky * 0.75 + (40 if (x - wx + y - wy) % 5 == 0 else 0))
         if lamp:
-            for (gx, gy, rad, s) in ((self.windows[0][0] + 3, self.windows[0][1] + 3, 16, 0.32),
-                                     (self.windows[1][0] + 3, self.windows[1][1] + 3, 16, 0.32),
-                                     (self.lantern[0], self.lantern[1], 13, 0.45)):
+            glows = [(wx + ww // 2, wy + wh // 2, 14, 0.3) for (wx, wy, ww, wh) in self.windows]
+            glows += [(self.door_lamp[0], self.door_lamp[1], 11, 0.45), (self.lantern[0], self.lantern[1], 13, 0.45)]
+            for (gx, gy, rad, s) in glows:
                 sl = (slice(gy - rad, gy + rad), slice(gx - rad, gx + rad))
                 dd = np.hypot(XX[sl] - gx, (YY[sl] - gy) * 1.2)
                 a = np.clip(1 - dd / rad, 0, 1) ** 1.6 * s * self.dark * flick
                 a = np.floor(a * 8 + BAYER[sl]) / 8
                 img[sl] = vmix(img[sl], LAMP, a)
             blend(img, [self.lantern[1]], [self.lantern[0]], (255, 236, 170), 1.0)
+            blend(img, [self.door_lamp[1]], [self.door_lamp[0]], (255, 236, 170), 1.0)
         cx, cy = self.chimney
         colv = np.array((206, 206, 212)) * self.amb
         for i in range(8):
@@ -1028,11 +1356,15 @@ class Scene:
         m = (xs >= 0) & (xs < W) & (ys >= 0) & (ys < H)
         img[ys[m], xs[m]] = self.trunk_c[m]
         ph = TAU * t / F
-        cl_dx = self.sway(self.cl_cy, t) + 0.7 * np.sin(2 * ph + self.cl_ph)
-        ox = np.round(self.cl_cx[self.bl_cid] + cl_dx[self.bl_cid] + self.bl_ox).astype(int)
-        oy = np.round(self.cl_cy[self.bl_cid] + self.bl_oy).astype(int)
-        m = (ox + 1 >= 0) & (ox + 1 < W) & (oy + 1 >= 0) & (oy + 1 < H)
-        img[oy[m] + 1, ox[m] + 1] = self.bl_shadow
+        bx0 = self.cl_cx[self.bl_cid] + self.bl_ox
+        by0 = self.cl_cy[self.bl_cid] + self.bl_oy
+        oy = np.round(by0).astype(int)
+        # whole rows sway together underneath, so the rustling clumps on top never open seams
+        ox = np.round(bx0 + self.sway(by0, t)).astype(int)
+        m = (ox >= 0) & (ox < W) & (oy >= 0) & (oy < H)
+        img[oy[m], ox[m]] = self.bl_c[m]
+        jit = 0.7 * np.sin(2 * ph + self.cl_ph)[self.bl_cid]
+        ox = np.round(bx0 + self.sway(by0, t) + jit).astype(int)
         m = (ox >= 0) & (ox < W) & (oy >= 0) & (oy < H)
         img[oy[m], ox[m]] = self.bl_c[m]
 
