@@ -176,11 +176,6 @@ def sun_phase(a, ha):
     return "AFTERNOON"
 
 
-def phase_at(local_dt, lat, lon):
-    decl, ha = solar(local_dt.astimezone(timezone.utc), lon)
-    return sun_phase(altitude(lat, decl, ha), ha)
-
-
 # ---------------------------------------------------------------- colour tables
 SKY_AM = [  # alt, top, mid, horizon  (night: a bright anime-style blue/violet)
     (-90, (10, 16, 52), (28, 40, 108), (96, 80, 164)),
@@ -1093,28 +1088,29 @@ def scrim_layer():
     return over
 
 
-def text_layer(dt, label, phase):
+def text_layer(dt, label):
     """Crisp anti-aliased clock with a soft shadow, drawn at full resolution (Inter, OFL)."""
     ow, oh = W * SCALE, H * SCALE
     hm = dt.strftime("%I:%M").lstrip("0")
     ampm = dt.strftime("%p")
-    line2 = f"{label} · {phase.capitalize()}"
-    line3 = dt.strftime("%A, %-d %B")
+    line2 = dt.strftime("%A, %-d %B")
     f_time, f_ampm = _font("Inter-Bold.ttf", 60), _font("Inter-Bold.ttf", 26)
-    f2, f3 = _font("Inter-SemiBold.ttf", 21), _font("Inter-SemiBold.ttf", 19)
+    f_tz, f2 = _font("Inter-SemiBold.ttf", 26), _font("Inter-SemiBold.ttf", 21)
     margin, top = 26, 16
     d0 = ImageDraw.Draw(Image.new("L", (1, 1)))
     w_hm = d0.textlength(hm, font=f_time)
     w_ap = d0.textlength(ampm, font=f_ampm)
+    w_tz = d0.textlength(label, font=f_tz)
     right = ow - margin
 
-    def layout(draw, fill):
-        x = right - w_ap
+    def layout(draw, fill):          # "2:28 AM IST" / "Friday, 18 December"
         base = top + 60
-        draw.text((x, base), ampm, font=f_ampm, fill=fill, anchor="ls")
-        draw.text((x - 8 - w_hm, base), hm, font=f_time, fill=fill, anchor="ls")
-        draw.text((right, base + 12), line2, font=f2, fill=fill, anchor="ra")
-        draw.text((right, base + 40), line3, font=f3, fill=fill, anchor="ra")
+        x_tz = right - w_tz
+        x_ap = x_tz - 7 - w_ap
+        draw.text((x_tz, base), label, font=f_tz, fill=fill, anchor="ls")
+        draw.text((x_ap, base), ampm, font=f_ampm, fill=fill, anchor="ls")
+        draw.text((x_ap - 8 - w_hm, base), hm, font=f_time, fill=fill, anchor="ls")
+        draw.text((right, base + 14), line2, font=f2, fill=fill, anchor="ra")
 
     shadow = Image.new("L", (ow, oh), 0)
     layout(ImageDraw.Draw(shadow), 255)
@@ -1175,7 +1171,7 @@ def main():
     frames = [np.clip(scene.render(t), 0, 255).astype(np.uint8) for t in range(F)]
 
     scrim = scrim_layer()
-    text = text_layer(now, label, scene.phase())
+    text = text_layer(now, label)
     clean, big = [], []
     for fr in frames:
         im = Image.fromarray(fr).resize((W * SCALE, H * SCALE), Image.NEAREST).convert("RGBA")

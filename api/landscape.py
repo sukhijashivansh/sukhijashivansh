@@ -23,8 +23,6 @@ REPO = "sukhijashivansh/sukhijashivansh"
 FRAMES_URL = f"https://raw.githubusercontent.com/{REPO}/output/frames.npz"
 FALLBACK_URL = f"https://raw.githubusercontent.com/{REPO}/output/landscape.gif"
 TZ = os.environ.get("LANDSCAPE_TZ", "Asia/Kolkata")
-LAT = float(os.environ.get("LANDSCAPE_LAT", 28.61))
-LON = float(os.environ.get("LANDSCAPE_LON", 77.21))
 
 _cache = {"checked": 0.0, "etag": None, "idx": None, "pal": None}
 
@@ -50,7 +48,7 @@ def frames():
 def render(now):
     idx, pal = frames()
     label = (os.environ.get("LANDSCAPE_LABEL") or now.tzname() or TZ).upper()
-    over = np.asarray(G.text_layer(now, label, G.phase_at(now, LAT, LON)))
+    over = np.asarray(G.text_layer(now, label))
     alpha = over[..., 3]
     ys, xs = np.nonzero(alpha)
     y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
