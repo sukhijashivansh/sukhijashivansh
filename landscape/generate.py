@@ -163,10 +163,10 @@ def body_screen(ha, ha0, alt, max_alt):
 
 
 # ---------------------------------------------------------------- colour tables
-SKY_AM = [  # alt, top, mid, horizon
-    (-90, (4, 6, 18), (8, 11, 30), (15, 20, 46)),
-    (-18, (4, 6, 18), (8, 11, 30), (17, 23, 52)),
-    (-10, (11, 15, 44), (26, 29, 74), (64, 56, 106)),
+SKY_AM = [  # alt, top, mid, horizon  (night: a bright anime-style blue/violet)
+    (-90, (10, 16, 52), (28, 40, 108), (96, 80, 164)),
+    (-18, (10, 16, 52), (28, 40, 108), (100, 82, 166)),
+    (-10, (14, 22, 66), (44, 50, 124), (128, 90, 166)),
     (-4, (26, 36, 92), (84, 76, 136), (226, 132, 124)),
     (0, (56, 86, 156), (164, 126, 158), (255, 170, 112)),
     (5, (76, 126, 198), (164, 176, 208), (255, 206, 152)),
@@ -175,9 +175,9 @@ SKY_AM = [  # alt, top, mid, horizon
     (90, (38, 116, 228), (96, 170, 243), (174, 218, 252)),
 ]
 SKY_PM = [
-    (-90, (4, 6, 18), (8, 11, 30), (15, 20, 46)),
-    (-18, (4, 6, 18), (8, 11, 30), (17, 23, 52)),
-    (-10, (15, 13, 46), (38, 27, 78), (90, 46, 98)),
+    (-90, (10, 16, 52), (28, 40, 108), (96, 80, 164)),
+    (-18, (10, 16, 52), (28, 40, 108), (100, 82, 166)),
+    (-10, (18, 20, 70), (60, 44, 126), (146, 76, 146)),
     (-4, (32, 32, 88), (110, 64, 128), (242, 108, 88)),
     (0, (56, 76, 148), (190, 106, 136), (255, 138, 78)),
     (5, (76, 116, 188), (198, 156, 178), (255, 188, 118)),
@@ -186,9 +186,9 @@ SKY_PM = [
     (90, (38, 116, 228), (96, 170, 243), (174, 218, 252)),
 ]
 AMBIENT = [
-    (-90, (0.24, 0.28, 0.50)),
-    (-18, (0.24, 0.28, 0.50)),
-    (-8, (0.34, 0.32, 0.54)),
+    (-90, (0.44, 0.50, 0.82)),
+    (-18, (0.44, 0.50, 0.82)),
+    (-8, (0.50, 0.46, 0.76)),
     (-2, (0.66, 0.50, 0.56)),
     (3, (0.92, 0.70, 0.60)),
     (10, (0.98, 0.92, 0.86)),
@@ -196,8 +196,8 @@ AMBIENT = [
     (90, (1.0, 1.0, 1.0)),
 ]
 CLOUD = [  # lit, shade
-    (-90, (52, 60, 98), (20, 24, 48)),
-    (-10, (86, 74, 124), (34, 32, 66)),
+    (-90, (150, 156, 222), (54, 60, 124)),
+    (-10, (170, 136, 196), (66, 56, 120)),
     (-3, (246, 150, 136), (106, 72, 116)),
     (2, (255, 204, 156), (178, 120, 136)),
     (8, (255, 244, 230), (196, 190, 206)),
@@ -253,7 +253,7 @@ class Scene:
         self.night = clamp((-a - 3) / 12)
         self.dark = clamp((-a + 3) / 8)
         moon_up = clamp(self.moon_alt / 12)
-        amb = amb + 0.10 * self.illum * moon_up * self.night * np.array((0.8, 0.9, 1.0))
+        amb = amb + 0.14 * self.illum * moon_up * self.night * np.array((0.8, 0.9, 1.0))
         self.amb = amb
         self.cloud_lit, self.cloud_shade = interp_table(CLOUD, a)
         self.sun_disc, self.sun_glow = interp_table(SUN_COL, a)
@@ -265,7 +265,7 @@ class Scene:
             self.dcol = np.array(self.sun_glow) / 255.0
             lx_src = self.sun_xy[0]
         else:
-            self.direct = 0.45 * self.illum * moon_up * self.night
+            self.direct = 0.7 * self.illum * moon_up * self.night
             self.dcol = np.array((0.7, 0.8, 1.0))
             lx_src = self.moon_xy[0]
         self.lx = clamp((lx_src - W / 2) / (W * 0.4), -1, 1)
@@ -284,6 +284,12 @@ class Scene:
         hi = np.maximum(n, 0) * self.direct * 0.45
         sh = 1 + 0.3 * np.minimum(n, 0)
         return base * (self.amb + self.dcol * hi) * sh
+
+    def bloom(self, base, n=0.0):
+        """Blossoms stay luminous pink under moonlight, like an anime night."""
+        lit = self.light(base, n)
+        g = 0.6 * self.night
+        return lit + (np.asarray(base, dtype=float) * np.array((0.98, 0.9, 1.04)) - lit) * g
 
     def phase(self):
         a, ha = self.alt, self.ha
@@ -338,19 +344,21 @@ class Scene:
             d = np.abs((YY - 18) - (XX * 0.22))
             band = np.exp(-(d / 26) ** 2) * self.nz_fixed.fbm(XX * 0.035, YY * 0.05, 4)
             band = np.floor(np.clip(band * 1.3 - 0.25, 0, 1) * 6 + BAYER) / 6
-            img = vmix(img, (70, 70, 108), band * 0.35 * self.night * (YY < HOR))
+            tint = vmix(np.array((120, 120, 210.0)), np.array((214, 150, 220.0)),
+                        np.clip(self.nz_fixed(XX * 0.02 + 9, YY * 0.02), 0, 1))
+            img = vmix(img, tint, band * 0.42 * self.night * (YY < HOR))
             r = random.Random(42)
             st = []
-            for i in range(520):
-                if i < 340:
+            for i in range(760):
+                if i < 480:
                     x, y = r.uniform(0, W - 1), r.uniform(0, HOR - 14)
                 else:  # concentrated along the band
                     x = r.uniform(0, W - 1)
                     y = 18 + x * 0.22 + r.gauss(0, 12)
                     if not 0 <= y < HOR - 14:
                         continue
-                b0 = r.random() ** 2.2
-                col = r.choice([(255, 255, 255), (255, 255, 255), (200, 218, 255), (255, 228, 196)])
+                b0 = r.random() ** 1.8
+                col = r.choice([(255, 255, 255), (255, 255, 255), (200, 218, 255), (255, 228, 196), (255, 200, 236)])
                 st.append((x, y, b0, r.choice([1, 2, 3]), r.random(), col))
             self.stars = st
 
@@ -372,18 +380,19 @@ class Scene:
 
     def _moon(self, img):
         mx, my = self.moon_xy
-        r = 6.6
+        r = 9.5
         vis = clamp((self.moon_alt + 2) / 4) * (0.6 + 0.4 * self.night)
         k = math.cos(TAU * self.age / SYNODIC)
         waxing = self.age < SYNODIC / 2
         if self.night > 0.2:   # halo
             d = np.hypot(XX - mx, YY - my)
-            g = np.exp(-(d / 22) ** 2) * 0.32 * self.illum * self.night * (d > r)
-            g = np.floor(g * 10 + BAYER) / 10
-            img[:] = vmix(img, (180, 190, 220), g)
-        lit_c = np.array((240, 238, 218))
-        for dy in range(-7, 8):
-            for dx in range(-7, 8):
+            s = (0.35 + 0.65 * self.illum) * self.night * (d > r)
+            g = (np.exp(-(d / 16) ** 2) * 0.55 + np.exp(-(d / 60) ** 2) * 0.28) * s
+            g = np.floor(np.clip(g, 0, 0.9) * 12 + BAYER) / 12
+            img[:] = vmix(img, (196, 206, 250), g)
+        lit_c = np.array((255, 252, 236))
+        for dy in range(-10, 11):
+            for dx in range(-10, 11):
                 if math.hypot(dx, dy) > r:
                     continue
                 x, y = int(round(mx + dx)), int(round(my + dy))
@@ -394,10 +403,10 @@ class Scene:
                 lit = nx > edge if waxing else nx < -edge
                 if lit:
                     mare = self.nz_fixed(dx * 0.45 + 40, dy * 0.45 + 40)
-                    c = lit_c * (0.80 if mare > 0.62 else 0.92 if mare > 0.5 else 1.0)
+                    c = lit_c * (0.84 if mare > 0.62 else 0.94 if mare > 0.5 else 1.0) * (1 - 0.12 * (nx * nx + ny * ny))
                     img[y, x] = img[y, x] + (c - img[y, x]) * vis
                 elif self.night > 0.5:
-                    img[y, x] = img[y, x] * 0.85 + lit_c * 0.06
+                    img[y, x] = img[y, x] * 0.9 + np.array((120, 130, 190)) * 0.1
 
     def _ridged(self, x, sc, seed_y, oct_=5):
         s, amp, f, norm = 0.0, 0.5, sc, 0.0
@@ -681,7 +690,7 @@ class Scene:
                     idx = int(clamp((shade + 0.25) * 4.2, 0, 5))
                     ox_l.append(dx)
                     oy_l.append(dy)
-                    col_l.append(self.light(PINK[idx], shade * 0.5))
+                    col_l.append(self.bloom(PINK[idx], shade * 0.5))
                     cid_l.append(ci)
         rr = random.Random(3)
         self.cl_ph = np.array([rr.random() * TAU for _ in clusters])
@@ -691,9 +700,56 @@ class Scene:
         self.bl_ox = np.array(ox_l, dtype=float)
         self.bl_oy = np.array(oy_l, dtype=float)
         self.bl_c = np.array(col_l)
-        self.bl_shadow = self.light(PINK[0], -0.6) * 0.8
+        self.bl_shadow = self.bloom(PINK[0], -0.6) * 0.8
+        self._build_lanterns(clusters)
         self.clusters = clusters
         self.tree_h = self.tree_base[1] - min(c[1] - c[2] for c in clusters)
+
+    def _build_lanterns(self, clusters):
+        bx = self.tree_base[0]
+        low = sorted(clusters, key=lambda c: -(c[1] + c[2]))
+        picks = []
+        for (cx, cy, rad) in low:
+            if abs(cx - bx) < 8 or cx < 8 or cx > 140:
+                continue
+            if all(abs(cx - p[0]) >= 15 for p in picks):
+                picks.append((cx, cy, rad))
+            if len(picks) == 4:
+                break
+        self.lanterns = []
+        for i, (cx, cy, rad) in enumerate(picks):
+            x = int(round(cx))
+            top = int(round(cy + rad * 0.55))
+            self.lanterns.append((x, int(round(cy)), top + 2 + (i % 2) * 2, i))
+
+    def _lanterns(self, img, t):
+        lit = self.dark > 0.2
+        for (x, y0, y1, i) in self.lanterns:
+            sw = float(self.sway(y0, t)) + 0.6 * math.sin(TAU * t / F * 2 + i)
+            xs = x + round(sw)
+            for y in range(y0, y1):
+                blend(img, [y], [x + round(sw * (y - y0) / max(1, y1 - y0))], (40, 30, 30), 0.7)
+            flick = 0.88 + 0.12 * math.sin(TAU * (3 * t / F) + i * 1.7)
+            if lit:
+                rad = 10
+                sl = (slice(max(0, y1 + 3 - rad), y1 + 3 + rad), slice(max(0, xs - rad), xs + rad + 1))
+                dd = np.hypot(XX[sl] - xs, (YY[sl] - y1 - 3) * 1.1)
+                a = np.clip(1 - dd / rad, 0, 1) ** 1.5 * 0.5 * self.dark * flick
+                a = np.floor(a * 8 + BAYER[sl]) / 8
+                img[sl] = vmix(img[sl], (255, 150, 90), a)
+            body = (255, 136, 72) if lit else self.light((196, 52, 44), 0.2)
+            hi = (255, 214, 140) if lit else self.light((232, 96, 72), 0.4)
+            cap = self.light((40, 30, 30))
+            blend(img, [y1, y1], [xs, xs + 1], cap, 1.0)
+            for dy in range(1, 6):
+                w = 1 if dy in (1, 5) else 2
+                for dx in range(-w + 1, w + 1):
+                    c = hi if (dx == 0 and 2 <= dy <= 4) else body
+                    if lit:
+                        c = np.array(c) * flick
+                    blend(img, [y1 + dy], [xs + dx], c, 1.0)
+            blend(img, [y1 + 6, y1 + 6], [xs, xs + 1], cap, 1.0)
+            blend(img, [y1 + 7], [xs], (255, 200, 120) if lit else (200, 60, 50), 0.8)
 
     def sway(self, y, t):
         k = np.clip((self.tree_base[1] - np.asarray(y, dtype=float)) / self.tree_h, 0, 1) ** 1.6
@@ -730,7 +786,7 @@ class Scene:
                 x0=cx + r.uniform(-rad, rad), y0=cy + r.uniform(-rad * 0.4, rad * 0.5),
                 k=r.choice([1, 1, 2]), off=r.random(), drift=r.uniform(20, 70),
                 wob=r.uniform(1.5, 4), wph=r.random(), fall=r.uniform(40, 75),
-                col=self.light(r.choice([PINK[2], PINK[3], PINK[3], PINK[4]]), 0.3)))
+                col=self.bloom(r.choice([PINK[2], PINK[3], PINK[3], PINK[4]]), 0.3)))
         self.flies = [(r.uniform(4, 150) if i % 3 else r.uniform(270, 396), r.uniform(112, 160),
                        r.uniform(3, 10), r.uniform(2, 6), r.choice([1, 2]), r.choice([1, 2, 3]),
                        r.uniform(0, TAU)) for i in range(28)]
@@ -777,6 +833,7 @@ class Scene:
         self._cabin_live(img, t)
         self._grass(img, t)
         self._tree(img, t)
+        self._lanterns(img, t)
         self._petals(img, t)
         self._fireflies(img, t)
         return img
@@ -813,6 +870,12 @@ class Scene:
             near = np.exp(-((xs - sxp) ** 2 + (ys - syp) ** 2) / (2 * 55.0 ** 2))
             edge = (a > 0.05) & (a < 0.55)
             col = np.where(edge[..., None], vmix(col, self.sun_glow, near * 0.8), col)
+        elif self.moon_alt > -2 and self.night > 0.2:   # moonlit silver lining
+            mxp, myp = self.moon_xy
+            near = np.exp(-((xs - mxp) ** 2 + (ys - myp) ** 2) / (2 * 45.0 ** 2)) * (0.4 + 0.6 * self.illum)
+            edge = (a > 0.05) & (a < 0.6)
+            col = np.where(edge[..., None], vmix(col, (226, 230, 255), near * 0.85), col)
+            col = vmix(col, (190, 196, 240), near * 0.25)
         aq = np.floor(a * 4 + BAYER[y0:y1]) / 4
         cover = 0.96 - 0.12 * self.night
         img[y0:y1] = vmix(img[y0:y1], col, aq * cover)
