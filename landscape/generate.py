@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 W, H = 200, 100          # low-res canvas
 SCALE = 4                # output pixel size
@@ -160,30 +160,6 @@ ROOF = [(96, 36, 36), (132, 52, 46), (168, 72, 58)]
 STONE = [(90, 92, 100), (130, 132, 140)]
 LAMP = (255, 206, 120)
 FIREFLY = (220, 255, 130)
-
-# ---------------------------------------------------------------- font 3x5
-FONT = {
-    "0": "111101101101111", "1": "010110010010111", "2": "111001111100111",
-    "3": "111001111001111", "4": "101101111001001", "5": "111100111001111",
-    "6": "111100111101111", "7": "111001001001001", "8": "111101111101111",
-    "9": "111101111001111", "A": "010101111101101", "B": "110101110101110",
-    "C": "011100100100011", "D": "110101101101110", "E": "111100110100111",
-    "F": "111100110100100", "G": "011100101101011", "H": "101101111101101",
-    "I": "111010010010111", "J": "001001001101010", "K": "101101110101101",
-    "L": "100100100100111", "M": "101111111101101", "N": "110101101101101",
-    "O": "010101101101010", "P": "110101110100100", "Q": "010101101110011",
-    "R": "110101110101101", "S": "011100010001110", "T": "111010010010010",
-    "U": "101101101101111", "V": "101101101101010", "W": "101101111111101",
-    "X": "101101010101101", "Y": "101101010010010", "Z": "111001010100111",
-    ":": "000010000010000", ".": "000000000000010", "-": "000000111000000",
-    "+": "000010111010000", "/": "001001010100100", " ": "000000000000000",
-    "·": "000000010000000", ",": "000000000010100",
-}
-
-
-def text_width(s, scale=1):
-    return len(s) * 4 * scale - scale
-
 
 # ---------------------------------------------------------------- scene build
 class Scene:
@@ -429,7 +405,6 @@ class Scene:
         self._tree(img, t)
         self._petals(img, t)
         self._fireflies(img, t)
-        self._text(img)
         return img
 
     def _px(self, img, x, y, col, lit_=True, a=1.0):
@@ -683,33 +658,6 @@ class Scene:
             for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                 self._px(img, x + dx, y + dy, FIREFLY, lit_=False, a=0.25 * b)
 
-    def _text(self, img):
-        dt = self.local
-        hh = dt.strftime("%I:%M %p").lstrip("0")
-        line2 = f"{self.label} · {self.phase()}"
-        line3 = dt.strftime("%a %d %b").upper()
-        y = 5
-        for s, sc in ((hh, 2), (line2, 1), (line3, 1)):
-            self._draw_text(img, W - 6 - text_width(s, sc), y, s, sc)
-            y += 5 * sc + 3
-
-    def _draw_text(self, img, x0, y0, s, sc):
-        white = np.array((246, 246, 250))
-        for ch_i, ch in enumerate(s):
-            g = FONT.get(ch, FONT[" "])
-            for gy in range(5):
-                for gx in range(3):
-                    if g[gy * 3 + gx] != "1":
-                        continue
-                    for sy in range(sc):
-                        for sx in range(sc):
-                            x = x0 + ch_i * 4 * sc + gx * sc + sx
-                            y = y0 + gy * sc + sy
-                            for (ox, oy, c, a) in ((1, 1, np.zeros(3), 0.55), (0, 0, white, 1.0)):
-                                xx, yy = x + ox, y + oy
-                                if 0 <= xx < W and 0 <= yy < H:
-                                    img[yy, xx] = img[yy, xx] + (c - img[yy, xx]) * a
-
     def prepare(self):
         r = random.Random(99)
         self.clouds = []
@@ -748,6 +696,49 @@ class Scene:
                        r.uniform(0, 6.28)) for i in range(16)]
 
 
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+
+
+def text_overlay(scene):
+    """Crisp anti-aliased clock drawn at full resolution (Inter, OFL)."""
+    ow, oh = W * SCALE, H * SCALE
+    bold = lambda size: ImageFont.truetype(os.path.join(FONT_DIR, "Inter-Bold.ttf"), size)
+    semi = lambda size: ImageFont.truetype(os.path.join(FONT_DIR, "Inter-SemiBold.ttf"), size)
+    dt = scene.local
+    hm = dt.strftime("%I:%M").lstrip("0")
+    ampm = dt.strftime("%p")
+    phase = scene.phase().capitalize()
+    line2 = f"{scene.label} \u00b7 {phase}"
+    line3 = dt.strftime("%A, %-d %B")
+
+    f_time, f_ampm, f2, f3 = bold(60), bold(26), semi(21), semi(19)
+    margin, top = 26, 16
+    d0 = ImageDraw.Draw(Image.new("L", (1, 1)))
+    w_hm = d0.textlength(hm, font=f_time)
+    w_ap = d0.textlength(ampm, font=f_ampm)
+    gap = 8
+    right = ow - margin
+
+    def layout(draw, fill):
+        x = right - w_ap
+        base = top + 60  # baseline of the big digits
+        draw.text((x, base), ampm, font=f_ampm, fill=fill, anchor="ls")
+        draw.text((x - gap - w_hm, base), hm, font=f_time, fill=fill, anchor="ls")
+        draw.text((right, base + 12), line2, font=f2, fill=fill, anchor="ra")
+        draw.text((right, base + 40), line3, font=f3, fill=fill, anchor="ra")
+
+    shadow = Image.new("L", (ow, oh), 0)
+    layout(ImageDraw.Draw(shadow), 255)
+    shadow = shadow.filter(ImageFilter.GaussianBlur(3))
+    over = Image.new("RGBA", (ow, oh), (0, 0, 0, 0))
+    over.putalpha(shadow.point(lambda v: int(v * 0.55)))
+    over = over.transform(over.size, Image.AFFINE, (1, 0, -1, 0, 1, -2))  # shift shadow down-right
+    txt = Image.new("RGBA", (ow, oh), (0, 0, 0, 0))
+    layout(ImageDraw.Draw(txt), (250, 250, 252, 255))
+    over.alpha_composite(txt)
+    return over
+
+
 def corner_mask():
     m = np.zeros((H, W), dtype=bool)
     rad = 4
@@ -778,24 +769,31 @@ def main():
     scene.prepare()
     frames = [np.clip(scene.render(t), 0, 255).astype(np.uint8) for t in range(F)]
 
-    # one shared 255-colour palette, index 255 reserved for transparent corners
-    strip = Image.fromarray(np.concatenate(frames[:: max(1, F // 12)], axis=0))
-    pal_img = strip.quantize(colors=255, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
-    mask = corner_mask()
-    out = []
+    # upscale, add the clock, then quantise to one shared palette
+    overlay = text_overlay(scene)
+    big = []
     for fr in frames:
-        q = Image.fromarray(fr).quantize(palette=pal_img, dither=Image.Dither.NONE)
-        arr = np.array(q)
-        arr[mask] = 255
-        q = Image.new("P", (W, H))
+        im = Image.fromarray(fr).resize((W * SCALE, H * SCALE), Image.NEAREST).convert("RGBA")
+        im.alpha_composite(overlay)
+        big.append(im.convert("RGB"))
+    strip = Image.new("RGB", (W * SCALE, H * SCALE * 6))
+    for i, im in enumerate(big[:: F // 6][:6]):
+        strip.paste(im, (0, i * H * SCALE))
+    pal_img = strip.quantize(colors=255, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    pal = pal_img.getpalette()[: 255 * 3] + [0, 0, 0]
+    mask = np.kron(corner_mask(), np.ones((SCALE, SCALE), dtype=bool))
+    out = []
+    for im in big:
+        arr = np.array(im.quantize(palette=pal_img, dither=Image.Dither.NONE))
+        arr[mask] = 255  # index 255 = transparent rounded corners
+        q = Image.new("P", im.size)
         q.frombytes(arr.astype(np.uint8).tobytes())
-        pal = pal_img.getpalette()[: 255 * 3] + [0, 0, 0]
         q.putpalette(pal)
-        out.append(q.resize((W * SCALE, H * SCALE), Image.NEAREST))
+        out.append(q)
     out[0].save(a.out, save_all=True, append_images=out[1:], duration=DELAY, loop=0,
                 transparency=255, disposal=1, optimize=False)
     if a.preview:
-        Image.fromarray(frames[F // 3]).resize((W * SCALE, H * SCALE), Image.NEAREST).save(a.preview)
+        big[F // 3].save(a.preview)
     print(f"{a.out}: {now:%Y-%m-%d %H:%M} {label} sun {scene.alt:+.1f}° "
           f"moon {scene.moon_alt:+.1f}° ({scene.illum:.0%} lit) -> {scene.phase()}")
 
