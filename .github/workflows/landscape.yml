@@ -30,7 +30,7 @@ jobs:
           LANDSCAPE_TZ: Asia/Kolkata
           LANDSCAPE_LAT: "28.61"   # change to your city for exact sunrise/sunset
           LANDSCAPE_LON: "77.21"
-        run: mkdir -p dist && python landscape/generate.py --out dist/landscape.gif
+        run: mkdir -p dist && python landscape/generate.py --out dist/landscape.gif --frames-out dist/frames.npz
       - name: Publish to the output branch (force-pushed, so history stays tiny)
         run: |
           cd dist

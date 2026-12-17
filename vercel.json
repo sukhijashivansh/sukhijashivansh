@@ -1,0 +1,6 @@
+{
+  "functions": {
+    "api/landscape.py": { "includeFiles": "landscape/**", "maxDuration": 10 }
+  },
+  "rewrites": [{ "source": "/landscape.gif", "destination": "/api/landscape" }]
+}

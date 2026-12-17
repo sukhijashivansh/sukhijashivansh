@@ -162,6 +162,25 @@ def body_screen(ha, ha0, alt, max_alt):
     return x, y
 
 
+def sun_phase(a, ha):
+    if a < -12:
+        return "NIGHT"
+    if a < -0.8:
+        return "DUSK" if ha > 0 else "DAWN"
+    if a < 8:
+        return "SUNSET" if ha > 0 else "SUNRISE"
+    if ha < -18:
+        return "MORNING"
+    if ha <= 18:
+        return "NOON"
+    return "AFTERNOON"
+
+
+def phase_at(local_dt, lat, lon):
+    decl, ha = solar(local_dt.astimezone(timezone.utc), lon)
+    return sun_phase(altitude(lat, decl, ha), ha)
+
+
 # ---------------------------------------------------------------- colour tables
 SKY_AM = [  # alt, top, mid, horizon  (night: a bright anime-style blue/violet)
     (-90, (10, 16, 52), (28, 40, 108), (96, 80, 164)),
@@ -292,18 +311,7 @@ class Scene:
         return lit + (np.asarray(base, dtype=float) * np.array((0.98, 0.9, 1.04)) - lit) * g
 
     def phase(self):
-        a, ha = self.alt, self.ha
-        if a < -12:
-            return "NIGHT"
-        if a < -0.8:
-            return "DUSK" if self.pm else "DAWN"
-        if a < 8:
-            return "SUNSET" if self.pm else "SUNRISE"
-        if ha < -18:
-            return "MORNING"
-        if ha <= 18:
-            return "NOON"
-        return "AFTERNOON"
+        return sun_phase(self.alt, self.ha)
 
     @staticmethod
     def curve(pts, x):
@@ -1071,18 +1079,29 @@ class Scene:
 FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
 
 
-def text_overlay(scene):
-    """Crisp anti-aliased clock drawn at full resolution (Inter, OFL)."""
+def _font(name, size):
+    return ImageFont.truetype(os.path.join(FONT_DIR, name), size)
+
+
+def scrim_layer():
+    """Soft dark backdrop in the top-right that keeps the clock readable on bright skies."""
     ow, oh = W * SCALE, H * SCALE
-    bold = lambda size: ImageFont.truetype(os.path.join(FONT_DIR, "Inter-Bold.ttf"), size)
-    semi = lambda size: ImageFont.truetype(os.path.join(FONT_DIR, "Inter-SemiBold.ttf"), size)
-    dt = scene.local
+    yy, xx = np.mgrid[0:oh, 0:ow]
+    scrim = np.exp(-(((xx - ow) / 300.0) ** 2 + ((yy - 10) / 120.0) ** 2)) * 70
+    over = Image.new("RGBA", (ow, oh), (0, 0, 0, 0))
+    over.putalpha(Image.fromarray(scrim.astype(np.uint8)))
+    return over
+
+
+def text_layer(dt, label, phase):
+    """Crisp anti-aliased clock with a soft shadow, drawn at full resolution (Inter, OFL)."""
+    ow, oh = W * SCALE, H * SCALE
     hm = dt.strftime("%I:%M").lstrip("0")
     ampm = dt.strftime("%p")
-    line2 = f"{scene.label} · {scene.phase().capitalize()}"
+    line2 = f"{label} · {phase.capitalize()}"
     line3 = dt.strftime("%A, %-d %B")
-
-    f_time, f_ampm, f2, f3 = bold(60), bold(26), semi(21), semi(19)
+    f_time, f_ampm = _font("Inter-Bold.ttf", 60), _font("Inter-Bold.ttf", 26)
+    f2, f3 = _font("Inter-SemiBold.ttf", 21), _font("Inter-SemiBold.ttf", 19)
     margin, top = 26, 16
     d0 = ImageDraw.Draw(Image.new("L", (1, 1)))
     w_hm = d0.textlength(hm, font=f_time)
@@ -1097,10 +1116,6 @@ def text_overlay(scene):
         draw.text((right, base + 12), line2, font=f2, fill=fill, anchor="ra")
         draw.text((right, base + 40), line3, font=f3, fill=fill, anchor="ra")
 
-    yy, xx = np.mgrid[0:oh, 0:ow]
-    scrim = np.exp(-(((xx - ow) / 300.0) ** 2 + ((yy - 10) / 120.0) ** 2)) * 70
-    over_s = Image.new("RGBA", (ow, oh), (0, 0, 0, 0))
-    over_s.putalpha(Image.fromarray(scrim.astype(np.uint8)))
     shadow = Image.new("L", (ow, oh), 0)
     layout(ImageDraw.Draw(shadow), 255)
     shadow = shadow.filter(ImageFilter.GaussianBlur(3))
@@ -1109,9 +1124,24 @@ def text_overlay(scene):
     over = over.transform(over.size, Image.AFFINE, (1, 0, -1, 0, 1, -2))
     txt = Image.new("RGBA", (ow, oh), (0, 0, 0, 0))
     layout(ImageDraw.Draw(txt), (250, 250, 252, 255))
-    over_s.alpha_composite(over)
-    over_s.alpha_composite(txt)
-    return over_s
+    over.alpha_composite(txt)
+    return over
+
+
+def encode_gif(idx, pal, fp):
+    """idx: (frames, h, w) palette indices, 255 = transparent. Unchanged pixels are stored as
+    transparent so each frame only carries what moved."""
+    enc = idx.copy()
+    enc[1:][idx[1:] == idx[:-1]] = 255
+    pal = list(np.asarray(pal, dtype=np.uint8).reshape(-1)[: 255 * 3]) + [0, 0, 0]
+    out = []
+    for fr in enc:
+        q = Image.new("P", (fr.shape[1], fr.shape[0]))
+        q.frombytes(np.ascontiguousarray(fr, dtype=np.uint8).tobytes())
+        q.putpalette(pal)
+        out.append(q)
+    out[0].save(fp, format="GIF", save_all=True, append_images=out[1:], duration=DELAY, loop=0,
+                transparency=255, disposal=1, optimize=False)
 
 
 def corner_mask(rad=6):
@@ -1133,6 +1163,7 @@ def main():
     ap.add_argument("--time", help="local time to render, e.g. 2026-12-17T18:05 (default: now)")
     ap.add_argument("--out", default="landscape.gif")
     ap.add_argument("--preview", help="also save one frame as PNG here")
+    ap.add_argument("--frames-out", help="also save clock-free frames (.npz) for the live clock")
     a = ap.parse_args()
 
     tz = ZoneInfo(a.tz)
@@ -1143,33 +1174,38 @@ def main():
     scene.build()
     frames = [np.clip(scene.render(t), 0, 255).astype(np.uint8) for t in range(F)]
 
-    overlay = text_overlay(scene)
-    big = []
+    scrim = scrim_layer()
+    text = text_layer(now, label, scene.phase())
+    clean, big = [], []
     for fr in frames:
         im = Image.fromarray(fr).resize((W * SCALE, H * SCALE), Image.NEAREST).convert("RGBA")
-        im.alpha_composite(overlay)
+        im.alpha_composite(scrim)
+        clean.append(im.convert("RGB"))
+        im.alpha_composite(text)
         big.append(im.convert("RGB"))
-    strip = Image.new("RGB", (W * SCALE, H * SCALE * 6))
-    for i, im in enumerate(big[:: F // 6][:6]):
-        strip.paste(im, (0, i * H * SCALE))
+    # Palette sample: a few whole frames (weighted by area) plus every distinct colour of the
+    # animation once each, so small warm details (lit windows, lanterns, logs) keep their own
+    # colours instead of losing them to the large sky and lake.
+    sample = [np.array(im).reshape(-1, 3) for im in big[:: F // 6][:6]]
+    uniq = np.unique((np.concatenate([f.reshape(-1, 3) for f in frames]) >> 2), axis=0) << 2
+    sample.append(np.repeat(uniq, max(1, sum(len(x) for x in sample) // (3 * len(uniq))), axis=0))
+    sample = np.concatenate(sample)
+    side = int(math.ceil(math.sqrt(len(sample))))
+    sample = np.concatenate([sample, np.repeat(sample[:1], side * side - len(sample), axis=0)])
+    strip = Image.fromarray(sample.reshape(side, side, 3).astype(np.uint8))
     pal_img = strip.quantize(colors=255, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
-    pal = pal_img.getpalette()[: 255 * 3] + [0, 0, 0]
+    pal = np.array(pal_img.getpalette()[: 255 * 3], dtype=np.uint8).reshape(255, 3)
     mask = np.kron(corner_mask(), np.ones((SCALE, SCALE), dtype=bool))
-    out = []
-    prev = None
-    for im in big:
-        arr = np.array(im.quantize(palette=pal_img, dither=Image.Dither.NONE))
-        arr[mask] = 255
-        enc = arr.copy()
-        if prev is not None:      # unchanged pixels stay transparent: much smaller file
-            enc[arr == prev] = 255
-        prev = arr
-        q = Image.new("P", im.size)
-        q.frombytes(enc.astype(np.uint8).tobytes())
-        q.putpalette(pal)
-        out.append(q)
-    out[0].save(a.out, save_all=True, append_images=out[1:], duration=DELAY, loop=0,
-                transparency=255, disposal=1, optimize=False)
+
+    def to_idx(ims):
+        arr = np.stack([np.array(im.quantize(palette=pal_img, dither=Image.Dither.NONE)) for im in ims])
+        arr[:, mask] = 255
+        return arr
+
+    encode_gif(to_idx(big), pal, a.out)
+    if a.frames_out:   # clock-free frames for the live clock service (api/landscape.py)
+        np.savez_compressed(a.frames_out, idx=to_idx(clean), pal=pal,
+                            rendered=np.array(now.isoformat()))
     if a.preview:
         big[F // 3].save(a.preview)
     print(f"{a.out}: {now:%Y-%m-%d %H:%M} {label} sun {scene.alt:+.1f}° "
