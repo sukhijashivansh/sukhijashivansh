@@ -536,20 +536,33 @@ class Scene:
         val = ~mtn
         vx, vz, vy, vxx = pwx[val], pz[val], py[val], px[val]
         pn = np.clip((vy - HY) / (H - HY), 0, 1)
-        patch = nz.fbm(vx * 0.06 + 300, vz * 0.06, 3)
+        patch = nz.fbm(vx * 0.05 + 300, vz * 0.05, 4)           # lush vs thin
+        dry = nz.fbm(vx * 0.02 + 610, vz * 0.028 + 40, 4)        # broad sun-dried stretches
         clump = nz.fbm(vx * 0.5 + 500, vz * 0.5, 3)
-        stops = [0.30, 0.44, 0.58, 0.74]
-        greens = [(30, 66, 46), (46, 94, 56), (78, 128, 64), (120, 140, 74)]
+        stops = [0.28, 0.42, 0.56, 0.72]
+        greens = [(32, 54, 38), (54, 80, 48), (86, 106, 58), (118, 126, 70)]
         a = np.stack([np.interp(patch, stops, [g[i] for g in greens]) for i in range(3)], axis=1)
-        a *= (0.78 + 0.44 * clump * (vz < 220) + 0.22 * (vz >= 220))[:, None]
+        dm = smooth(0.48, 0.68, dry + 0.1 * (clump - 0.5))[:, None] * 0.7
+        straw = np.array((152, 136, 86)) * (0.78 + 0.4 * patch)[:, None]
+        a = a * (1 - dm) + straw * dm
+        hue = vhash(vxx, vy, 41)                                  # each blade a slightly different hue
+        a *= np.stack([0.9 + 0.2 * hue, np.ones_like(hue), 1.1 - 0.2 * hue], axis=1)
+        near_v = (vz < 220)
+        a *= (0.8 + 0.4 * clump * near_v + 0.2 * ~near_v)[:, None]
+        # blades: vertical strokes, bright tips, deep shadow between them (only up close)
         Lb = np.maximum(1, (1.0 + 5 * pn ** 1.5)).astype(int)
         off = (vhash(vxx, 0, 5) * 9).astype(int)
         cell = (vy + off) // Lb
         rb = vhash(vxx, cell, 6)
         tip = ((vy + off) % Lb) == 0
-        a[rb > 0.83] *= 1.2
-        a[(rb > 0.83) & tip] *= 1.12
-        a[rb < 0.12] *= 0.74
+        k = np.clip(pn * 1.6, 0.25, 1.0)
+        a[rb > 0.8] *= 1 + 0.18 * k[rb > 0.8, None]
+        a[(rb > 0.8) & tip] += np.array((14, 12, 2)) * k[(rb > 0.8) & tip, None]
+        a[rb < 0.2] *= 1 - 0.34 * k[rb < 0.2, None]
+        thatch = (vhash(vxx, vy, 42) < 0.05 * near_v) & (rb > 0.3)
+        a[thatch] = np.array((116, 96, 64)) * (0.85 + 0.3 * vhash(vxx, vy, 43))[thatch, None]
+        g = a.mean(axis=1, keepdims=True)                         # tame the saturation, more so far away
+        a = g + (a - g) * (0.9 - 0.25 * smooth(150.0, 300.0, vz))[:, None]
         copse = (nz.fbm(vx / 30.0 + 90, vz / 30.0, 3) > 0.56) & (vz > 160)
         cc = np.array((32, 62, 44)) * (0.8 + 0.5 * (vhash(vxx, vy, 33) > 0.6))[:, None]
         a[copse] = cc[copse]
@@ -568,8 +581,8 @@ class Scene:
         pet = (vhash(vxx, vy, 9) < dens * 0.6) & ~onpath
         pink = np.where((vhash(vxx, vy, 10) > 0.5)[:, None], np.array(PINK[3], float), np.array(PINK[4], float))
         a[pet] = pink[pet]
-        flower = (vhash(vxx, vy, 11) < 0.012 * (vz < 260)) & ~pet & ~onpath & ~copse
-        fcl = np.array([(250, 246, 230), (255, 222, 110), (236, 150, 190), (176, 150, 240)], dtype=float)
+        flower = (vhash(vxx, vy, 11) < 0.006 * (vz < 260)) & ~pet & ~onpath & ~copse
+        fcl = np.array([(238, 232, 212), (250, 214, 104), (232, 142, 182), (170, 146, 232)], dtype=float)
         a[flower] = fcl[(vhash(vxx, vy, 12)[flower] * 4).astype(int)]
         alb[val] = a
 
@@ -617,13 +630,18 @@ class Scene:
         h = float(self.terrain_h(np.array([wx]), np.array([z]))[0])
         return HY + (CAM_H - h) * FOC / z
 
-    # ================================================================ cottage, dock, lanterns
+    # ================================================================ cottage, lantern
+    DOOR_X = 307.5            # screen x of the door's centre (the path ends here)
+
     def _build_cabin(self):
+        """A plaster-and-timber cottage: front gable toward the viewer, side wall receding right.
+        Drawn in design space (ground line at row 151) and shifted onto the terrain."""
         col, alpha = self.gcol, self.galpha
         lx = self.lx
-        base = self.ground_y(320, self.cabin_z)
-        OY = int(round(151 - base))          # the design is drawn for a base at row 151
+        base = self.ground_y(335, self.cabin_z)
+        OY = int(round(151 - base))
         self.cabin_base = base
+        house = np.zeros((H, W), dtype=bool)
 
         def poly(pts):
             im = Image.new("L", (W, H), 0)
@@ -635,7 +653,7 @@ class Scene:
             ImageDraw.Draw(im).line([(p0[0], p0[1] - OY), (p1[0], p1[1] - OY)], fill=1, width=width)
             return np.array(im, dtype=bool)
 
-        def paint(mask, base, n=0.0):
+        def paint(mask, base, n=0.0, part=True):
             ys, xs = np.nonzero(mask)
             if not len(ys):
                 return
@@ -645,96 +663,145 @@ class Scene:
             nn = nn[ys, xs] if nn.ndim == 2 else np.full(len(ys), float(nn))
             col[ys, xs] = self.light(b, nn)
             alpha[ys, xs] = True
+            if part:
+                house[ys, xs] = True
 
-        WOOD = np.array([(70, 46, 34), (104, 70, 48), (132, 92, 62), (158, 116, 80)], dtype=float)
-        RF = np.array([(84, 38, 40), (124, 52, 48), (156, 70, 58), (186, 96, 74)], dtype=float)
-        n_front = -lx * 0.55 + 0.05
-        n_side = lx * 0.55 - 0.12
         X, Y = XX, YY + OY
+        PLASTER = np.array((228, 220, 200), float)
+        TIMBER = np.array((78, 52, 40), float)
+        TIMBER_HI = np.array((108, 74, 54), float)
+        TRIM = np.array((236, 228, 208), float)
+        TILE = np.array([(92, 38, 36), (140, 58, 46), (168, 76, 56), (196, 104, 74)], float)
+        SHUTTER = np.array((56, 106, 100), float)
+        S0, S1, S2 = (np.array(c, float) for c in STONE)
+        n_front = -lx * 0.55 + 0.08
+        n_side = lx * 0.55 - 0.3
+        d = np.clip(X - 330, 0, 40) * 3 / 40            # side wall perspective drop
+        plaster_tex = 0.96 + 0.06 * self.nz_fixed(X * 0.5 + 40, Y * 0.5)
 
-        # foundation stones, down to wherever the ground is
-        found = np.zeros((H, W), dtype=bool)
-        for x in range(304, 366):
-            yb = 151 if x <= 331 else 151 - (x - 331) * 3 / 33
-            found[int(yb) - 2 - OY:int(yb) + 3 - OY, x] = True
-        stone = np.where(((X + (Y // 2) * 3) % 5 == 0) | (Y % 2 == 0), 0.8, 1.0)
-        paint(found, np.array(STONE[1])[None, None] * stone[..., None], np.where(X <= 331, n_front, n_side))
+        # ---- walls
+        front = poly([(300, 133), (330, 133), (330, 151), (300, 151)]) | poly([(300, 133.5), (330, 133.5), (315, 118)])
+        side = poly([(330, 133), (370, 130), (370, 148), (330, 151)])
+        paint(front, PLASTER[None, None] * plaster_tex[..., None], n_front)
+        paint(side, PLASTER[None, None] * plaster_tex[..., None], n_side)
+        # eave shadows on the plaster
+        paint(front & (line((315, 119), (299, 135), 3) | line((315, 119), (331, 135), 3)), PLASTER, n_front - 0.45)
+        paint(side & (Y < 133 - d + 2.5), PLASTER, n_side - 0.4)
 
-        # side wall (logs) receding to the right
-        side = poly([(331, 135.5), (364, 132.5), (364, 148), (331, 151)])
-        top_s = 135.5 - (X - 331) * 3 / 33
-        bot_s = 151 - (X - 331) * 3 / 33
-        v = np.clip((Y - top_s) / np.maximum(1, bot_s - top_s), 0, 0.999)
-        k = (v * 8).astype(int)
-        seam = ((v * 8) % 1) < 0.2
-        wood = WOOD[2][None, None] * (0.9 + 0.2 * vhash(X // 6, k, 3))[..., None]
-        wood = np.where(seam[..., None], WOOD[0], wood)
-        eave_sh = np.where(v < 0.16, -0.5, 0.0)
-        paint(side, wood, n_side + eave_sh)
-        ends = np.zeros((H, W), dtype=bool)
-        for i in range(8):                                   # round log ends at the corner
-            yc = 135.5 + (i + 0.5) * (151 - 135.5) / 8
-            ends |= (np.abs(X - 331.5) <= 1) & (np.abs(Y - yc) <= 0.6)
-        paint(ends & side, WOOD[3], n_front)
+        # ---- timber frame
+        tim_f = front & ((X <= 301) | (X >= 329) | ((Y >= 133) & (Y < 135)) | ((Y >= 145) & (Y < 147))
+                         | ((np.abs(X - 315) < 1) & (Y < 133)))
+        brace = (line((302, 145), (309, 135), 1) | line((328, 145), (321, 135), 1)) & front
+        paint(tim_f | brace, TIMBER, n_front)
+        paint(front & (Y >= 133) & (Y < 134) & (X > 301) & (X < 329), TIMBER_HI, n_front + 0.2)
+        top_s, sill_s = 133 - d, 145 - d
+        posts = ((X - 330) % 13 < 1.5) | (X >= 369)
+        tim_s = side & (posts | ((Y >= top_s) & (Y < top_s + 2)) | ((Y >= sill_s) & (Y < sill_s + 2)))
+        paint(tim_s, TIMBER, n_side)
+        # stone plinth on both faces
+        plinth = (front & (Y >= 147)) | (side & (Y >= 147 - d))
+        yy = np.where(X > 330, Y + d, Y)
+        stone = np.where(((X + (yy // 2) * 3) % 5 == 0) | ((yy % 2) < 0.5), 0.72, 1.0) \
+            * (0.9 + 0.2 * vhash(X // 2, yy // 2, 61))
+        paint(plinth, S1[None, None] * stone[..., None], np.where(X <= 330, n_front, n_side))
 
-        # front gable wall (vertical planks)
-        front = poly([(306, 135), (331, 135), (331, 151), (306, 151)]) | poly([(306, 135), (331, 135), (318.5, 122)])
-        plank = (X - 306) // 3
-        pk = vhash(plank, 0, 7)
-        fw = WOOD[2][None, None] * (0.88 + 0.22 * pk)[..., None]
-        fw = np.where(((X - 306) % 3 == 0)[..., None], WOOD[1], fw)
-        paint(front, fw, n_front)
-        under = line((318.5, 123), (305, 137), 2) & front   # shadow under the left barge board
-        paint(under, WOOD[0], -0.6)
+        # ---- door with a step and a lamp
+        door = (X >= 304) & (X <= 311) & (Y >= 137) & (Y <= 150)
+        dw = np.where(((X - 304) % 2 == 0)[..., None], np.array((88, 56, 40)), np.array((112, 72, 50)))
+        paint(door, dw, n_front - 0.2)
+        paint(door & ((X == 304) | (X == 311) | (Y == 137)), TRIM, n_front)
+        paint((X == 309) & (Y == 144), (232, 196, 110), 0.6)
+        paint((X >= 303) & (X <= 312) & (Y == 151), S2, 0.3)
+        paint((X == 314) & (Y >= 137) & (Y <= 138), (36, 30, 30), 0)
+        self.door_lamp = (314, 139 - OY)
 
-        # roof: side plane with shingle rows, then barge boards and ridge
-        roof = poly([(318.5, 120), (351, 117), (368, 131.5), (335.5, 134.5)])
-        s = np.clip(((X - 318.5) * 14.5 + (Y - 120) * 17) / (17 ** 2 + 14.5 ** 2), 0, 0.999)
-        rowi = (s * 7).astype(int)
-        tab = vhash((X + rowi * 2) // 3, rowi, 9)
-        rf = RF[2][None, None] * (0.86 + 0.24 * tab)[..., None]
-        rf = np.where((((s * 7) % 1) > 0.78)[..., None], RF[0], rf)
-        moss = (self.nz_fixed(X * 0.4 + 7, Y * 0.4) > 0.74) & (rowi >= 4)
-        rf = np.where(moss[..., None], np.array((86, 104, 62)), rf)
-        paint(roof, rf, 0.3 + 0.35 * lx)
-        paint(line((318.5, 120), (351, 117), 1), RF[3], 0.6)
-        paint(line((318.5, 120), (301, 137.5), 2), RF[1], n_front + 0.2)
-        paint(line((318.5, 120), (336, 135), 2), RF[1], n_front + 0.2)
-        paint(line((302, 138), (306, 138), 1), RF[0], 0)
-
-        # chimney
-        ch = poly([(352, 106), (358, 106), (358, 123), (352, 124)])
-        chs = np.where(((X + (Y // 2) * 2) % 4 == 0) | (Y % 2 == 0), 0.82, 1.0)
-        paint(ch, np.array(STONE[2])[None, None] * chs[..., None], lx * 0.5)
-        paint(poly([(351, 105), (359, 105), (359, 106), (351, 106)]), STONE[0], 0.4)
-        self.chimney = (355, 104 - OY)
-
-        # door, porch lamp, windows with frames and flower boxes
-        door = poly([(314, 140), (322, 140), (322, 151), (314, 151)])
-        paint(door, WOOD[1], n_front - 0.3)
-        paint(door & ((X == 314) | (X == 322) | (Y == 140)), WOOD[0], 0)
-        paint(door & (X == 318) & (Y > 141), WOOD[0], 0)
-        paint((X == 320) & (Y == 146), (220, 186, 96), 0.6)
-        paint((X == 325) & (Y >= 139) & (Y <= 140), (40, 34, 34), 0)
-        self.door_lamp = (325, 141 - OY)
+        # ---- windows (glass is drawn live; frames, sills, shutters and flower boxes here)
         self.windows = []
-        for (wx, wy) in ((338, 138), (352, 137), (316, 126)):
-            ww, wh = (6, 6) if wy > 130 else (5, 4)
-            frame = (X >= wx - 1) & (X <= wx + ww) & (Y >= wy - 1) & (Y <= wy + wh)
-            paint(frame, WOOD[0], 0)
-            if wy > 130:
-                paint((X >= wx - 2) & (X <= wx + ww + 1) & (Y == wy + wh + 1), WOOD[3], 0.4)
-                box = (X >= wx - 1) & (X <= wx + ww) & (Y == wy + wh + 2)
-                paint(box, WOOD[1], 0.0)
-                fl = ((Y == wy + wh + 2) | (Y == wy + wh + 1)) & (X >= wx) & (X <= wx + ww - 1) & (vhash(X, Y, 13) > 0.55)
-                paint(fl, (236, 96, 120), 0.4)
+        wins = [(319, 137, 6, 5, "f"), (313, 123, 4, 4, "g"), (338, 136, 6, 6, "s"), (355, 135, 6, 6, "s")]
+        for (wx, wy, ww, wh, kind) in wins:
+            if kind == "s":
+                wy = int(round(wy - (wx + ww / 2 - 330) * 3 / 40 + 1))
+            nface = n_side if kind == "s" else n_front
+            paint((X >= wx - 1) & (X <= wx + ww) & (Y >= wy - 1) & (Y <= wy + wh), TRIM, nface + 0.15)
+            if kind != "g":
+                paint((X >= wx - 2) & (X <= wx + ww + 1) & (Y == wy + wh + 1), TRIM, nface + 0.35)
+                paint((X >= wx - 1) & (X <= wx + ww) & (Y == wy + wh + 2), (60, 40, 30), nface - 0.3)
+                box = (X >= wx - 1) & (X <= wx + ww) & (Y == wy + wh + 3)
+                paint(box, (104, 70, 50), nface)
+                fl = ((Y == wy + wh + 2) | (Y == wy + wh + 3)) & (X >= wx - 1) & (X <= wx + ww) & (vhash(X, Y, 13) > 0.45)
+                fc = np.where((vhash(X, Y, 14) > 0.5)[..., None], np.array((236, 92, 112)), np.array((250, 220, 120)))
+                paint(fl, fc, 0.3)
+            if kind == "s":
+                for sx in (wx - 3, wx + ww + 1):
+                    sh = (X >= sx) & (X <= sx + 1) & (Y >= wy - 1) & (Y <= wy + wh)
+                    paint(sh, SHUTTER, nface)
+                    paint(sh & (Y % 2 == 0), SHUTTER * 0.8, nface)
             self.windows.append((wx, wy - OY, ww, wh))
 
-        # woodpile against the side wall
-        for i, (cx, cy) in enumerate(((367, 147), (370, 147), (373, 147), (368.5, 145), (371.5, 145), (370, 143))):
-            m = np.hypot(X - cx, Y - cy) <= 1.3
-            paint(m, WOOD[3] if i % 2 else WOOD[2], 0.3)
-            paint((np.abs(X - cx) < 0.5) & (np.abs(Y - cy) < 0.5), WOOD[1], 0)
+        # ---- roof: tiled side plane, gable overhang, fascia, ridge
+        roof = poly([(315, 114), (357, 110.5), (375, 131), (333, 135.5)])
+        u = np.clip(((X - 315) * 3.5 + (Y - 114) * 42) / 966.0, 0, 0.999)   # 0 at the ridge, 1 at the eave
+        course = (u * 9).astype(int)
+        fu = (u * 9) % 1
+        along = (X - 315) * 42 / 43.6 - (Y - 114) * 3.5 / 43.6
+        tile_i = ((along + course * 1.5) // 3).astype(int)
+        joint = ((along + course * 1.5) % 3) < 0.8
+        tv = 0.88 + 0.22 * vhash(tile_i, course, 9)
+        rc = TILE[2][None, None] * tv[..., None]
+        rc = np.where((fu > 0.72)[..., None], TILE[0], rc)
+        rc = np.where(((fu < 0.25) & ~joint)[..., None], TILE[3], rc)
+        rc = np.where((joint & (fu <= 0.72))[..., None], TILE[1], rc)
+        moss = (self.nz_fixed(X * 0.9 + 7, Y * 0.9) > 0.8) & (course >= 5) & (fu > 0.5)
+        rc = np.where(moss[..., None], np.array((92, 110, 64)), rc)
+        paint(roof, rc, 0.25 + 0.35 * lx)
+        # gable overhang: tile edge and fascia boards
+        gl, gr = line((315, 113), (296, 136.5), 1), line((315, 113), (334, 136.5), 1)
+        paint(line((315, 112), (295, 136), 1), TILE[0], 0)
+        paint(gl | gr, TILE[1], n_front + 0.1)
+        fl_, fr_ = line((315, 114.5), (297, 136.5), 2), line((315, 114.5), (333, 136.5), 2)
+        paint((fl_ | fr_) & ~roof, (64, 44, 34), n_front)
+        paint(line((315, 115.5), (298, 136.5), 1) | line((315, 115.5), (332, 136.5), 1), TIMBER_HI, n_front + 0.25)
+        paint(line((315, 113.5), (357, 110), 1), TILE[0], 0)
+        paint(line((315, 112.5), (357, 109), 1), TILE[3], 0.5)
+        paint(line((333, 136), (375, 131.5), 1), (54, 34, 30), -0.2)
+
+        # ---- chimney
+        ch = poly([(347, 101), (354, 101), (354, 117), (347, 118)])
+        chs = np.where(((X + (Y // 2) * 2) % 4 == 0) | (Y % 2 == 0), 0.8, 1.0) * (0.92 + 0.16 * vhash(X, Y // 2, 62))
+        paint(ch, S2[None, None] * chs[..., None], np.where(X < 351, n_front + 0.1, n_side + 0.1))
+        paint((X >= 346) & (X <= 355) & (Y >= 99) & (Y <= 100), S0, 0.3)
+        paint((X >= 348) & (X <= 353) & (Y == 98), (40, 34, 34), 0)
+        self.chimney = (350, 96 - OY)
+
+        # ---- selective outline: the silhouette's own colour, much darker
+        nb = np.zeros_like(house)
+        nb[1:, :] |= ~house[:-1, :]
+        nb[:-1, :] |= ~house[1:, :]
+        nb[:, 1:] |= ~house[:, :-1]
+        nb[:, :-1] |= ~house[:, 1:]
+        edge = house & nb
+        col[edge] = col[edge] * 0.45 + np.array((20, 12, 16)) * self.amb * 0.55
+        # corner where the two walls meet
+        corner = (np.abs(X - 330) < 0.6) & (front | side) & (Y > 134)
+        col[corner] = col[corner] * 0.7
+
+        # ---- bushes and contact shadow
+        for (bx, by, br, seed) in ((298, 149, 3.6, 1), (325.5, 150, 3.0, 2), (347, 146.5, 2.6, 3), (366, 145, 3.0, 4)):
+            blob = np.hypot((X - bx) / 1.15, Y - by) <= br + (vhash(X, Y, 70 + seed) - 0.5) * 1.2
+            blob &= Y <= by + 1
+            shade = np.clip((by - Y) / (2 * br) + 0.35 + 0.15 * (bx - X) * lx / br, 0, 1)
+            leaf = np.array((40, 72, 46))[None, None] * (0.7 + 0.6 * shade)[..., None]
+            leaf = np.where((vhash(X, Y, 80 + seed) > 0.8)[..., None], leaf * 1.25, leaf)
+            paint(blob, leaf, 0.0, part=False)
+            bloom = blob & (vhash(X, Y, 90 + seed) > 0.72) & (Y < by - 0.5)
+            fc = (210, 150, 230) if seed % 2 else (240, 170, 196)
+            paint(bloom, fc, 0.2, part=False)
+        for x in range(294, 382):
+            yb = (151 if x <= 330 else 151 - min(40, x - 330) * 3 / 40) - OY
+            for k, f in ((0, 0.55), (1, 0.7), (2, 0.85)):
+                yy_ = int(round(yb)) + k
+                if 0 <= yy_ < H and not alpha[yy_, x]:
+                    self.mcol[yy_, x] *= f
 
         # a stone lantern beside the path
         lz = 50.0
@@ -742,18 +809,18 @@ class Scene:
         lxs = int(round(W / 2 + (pcx - 5) * FOC / lz))
         lb = int(round(self.ground_y(lxs, lz)))
         X, Y = XX, YY
-        S0, S1, S2 = (np.array(c, float) for c in STONE)
         for (x0_, x1_, y0_, y1_, c_) in ((-3, 3, -1, 0, S0), (-1, 1, -4, -2, S1), (-3, 3, -5, -5, S1),
                                         (-2, 2, -9, -6, S1), (-4, 4, -10, -10, S2), (-2, 2, -11, -11, S2),
                                         (0, 0, -12, -12, S2)):
-            paint((X >= lxs + x0_) & (X <= lxs + x1_) & (Y >= lb + y0_) & (Y <= lb + y1_), c_, 0.2 + 0.3 * lx)
-        paint((X >= lxs - 1) & (X <= lxs + 1) & (Y >= lb - 8) & (Y <= lb - 7), (30, 26, 26), 0)
+            paint((X >= lxs + x0_) & (X <= lxs + x1_) & (Y >= lb + y0_) & (Y <= lb + y1_), c_, 0.2 + 0.3 * lx,
+                  part=False)
+        paint((X >= lxs - 1) & (X <= lxs + 1) & (Y >= lb - 8) & (Y <= lb - 7), (30, 26, 26), 0, part=False)
         self.lantern = (lxs, lb - 8)
 
     def path_x(self, z):
         """World x of the path's centre line at distance z (zero wiggle at both ends)."""
         t = np.clip((z - 20) / (self.cabin_z - 20), 0, 1)
-        door_wx = (318 - W / 2) * self.cabin_z / FOC
+        door_wx = (self.DOOR_X - W / 2) * self.cabin_z / FOC
         return PATH_X0 + (door_wx - PATH_X0) * t + 6 * np.sin(np.pi * t)
 
     # ================================================================ the old cherry tree
@@ -1007,7 +1074,7 @@ class Scene:
             x = r.uniform(0, W - 1)
             if abs(x - tbx) < 9 and y < tby + 3:
                 continue
-            if 300 <= x <= 378 and y < self.cabin_base + 3:
+            if 292 <= x <= 382 and y < self.cabin_base + 3:
                 continue
             p = (y - HY) / (H - HY)
             base = self.mcol[min(H - 1, y), int(x)]
@@ -1015,8 +1082,8 @@ class Scene:
             by.append(y)
             bh.append(1 + int(p * 6 * (0.5 + r.random())))
             bph.append(r.random() * TAU)
-            bc0.append(base * 0.85)
-            bc1.append(np.minimum(base * (1.35 + 0.3 * r.random()), 255))
+            bc0.append(base * 0.78)
+            bc1.append(np.minimum(base * (1.15 + 0.2 * r.random()) + np.array((10, 8, 0)), 255))
         self.blade = (np.array(bx), np.array(by, dtype=float), np.array(bh), np.array(bph),
                       np.array(bc0), np.array(bc1))
         self.flowers = []
@@ -1145,13 +1212,14 @@ class Scene:
             for y in range(wy, wy + wh):
                 for x in range(wx, wx + ww):
                     mull = x == wx + ww // 2 or y == wy + wh // 2
-                    if lamp:
-                        warm = np.array(LAMP) * (flick * (1.0 - 0.15 * ((y - wy) / wh)))
-                        img[y, x] = np.array((70, 44, 28)) * self.amb if mull else warm
-                    else:
-                        sky = np.array(mix(self.sky_hor, self.sky_top, 0.5))
-                        img[y, x] = (np.array(LOG[0]) * self.amb if mull
-                                     else sky * 0.75 + (40 if (x - wx + y - wy) % 5 == 0 else 0))
+                    if mull:
+                        img[y, x] = np.array((236, 228, 208)) * self.amb * (0.55 + 0.45 * self.direct)
+                    elif lamp:
+                        img[y, x] = np.array(LAMP) * (flick * (1.0 - 0.2 * ((y - wy) / wh)))
+                    else:   # dark glass with a slanted sky reflection
+                        sky = np.array(mix(self.sky_hor, self.sky_top, 0.4))
+                        glint = (x - wx) + (y - wy) in (1, 2)
+                        img[y, x] = sky * (0.62 if glint else 0.3) + np.array((20, 24, 34)) * self.amb
         if lamp:
             glows = [(wx + ww // 2, wy + wh // 2, 14, 0.3) for (wx, wy, ww, wh) in self.windows]
             glows += [(self.door_lamp[0], self.door_lamp[1], 11, 0.45), (self.lantern[0], self.lantern[1], 13, 0.45)]
