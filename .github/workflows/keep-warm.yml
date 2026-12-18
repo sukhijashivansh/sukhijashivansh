@@ -1,0 +1,14 @@
+name: Keep scene warm
+
+# Nudges the CDN-cached scene so it refreshes even when nobody is viewing the profile.
+# GitHub may skip or delay these runs; the live image works without them.
+on:
+  schedule:
+    - cron: "4,14,24,34,44,54 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - run: curl -s -o /dev/null -w "%{http_code} %{time_total}s\n" https://landscape-clock.vercel.app/api/scene

@@ -4,6 +4,10 @@
     "api/landscape.py": {
       "includeFiles": "landscape/**",
       "maxDuration": 30
+    },
+    "api/scene.py": {
+      "includeFiles": "landscape/**",
+      "maxDuration": 60
     }
   },
   "rewrites": [

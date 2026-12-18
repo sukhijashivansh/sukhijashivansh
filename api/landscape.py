@@ -1,38 +1,47 @@
-"""Live profile landscape.
-
-Renders the animated scene for the current time (sun, moon, sky), keeps it for up to
-10 minutes per instance, and stamps the exact current time on it for every request.
-GitHub's scheduled workflows are too unreliable to keep a pre-rendered scene fresh,
-so the scene is drawn here.
-"""
+"""Live profile landscape: the cached scene (api/scene.py) with the exact time stamped on it."""
 import io
 import os
 import sys
 import time
+import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 from zoneinfo import ZoneInfo
 
+import numpy as np
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "landscape"))
 import generate as G  # noqa: E402
 
+SCENE_URL = os.environ.get("LANDSCAPE_SCENE_URL", "https://landscape-clock.vercel.app/api/scene")
 FALLBACK_URL = "https://raw.githubusercontent.com/sukhijashivansh/sukhijashivansh/output/landscape.gif"
 TZ = os.environ.get("LANDSCAPE_TZ", "Asia/Kolkata")
-LAT = float(os.environ.get("LANDSCAPE_LAT", 28.61))
-LON = float(os.environ.get("LANDSCAPE_LON", 77.21))
-MAX_AGE = 600  # seconds a rendered scene is reused
 
 _cache = {"at": 0.0, "idx": None, "pal": None}
+_timing = {}
+
+
+def scene():
+    """Scene from the CDN, re-checked at most every 30 s per instance."""
+    if _cache["idx"] is None or time.time() - _cache["at"] > 30:
+        t = time.time()
+        req = urllib.request.Request(SCENE_URL, headers={"User-Agent": "landscape-clock"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            d = np.load(io.BytesIO(r.read()))
+            _cache.update(at=time.time(), idx=G.upscale(d["idx"]), pal=d["pal"])
+        _timing["scene"] = time.time() - t
+    return _cache["idx"], _cache["pal"]
 
 
 def render(now):
+    _timing.clear()
+    idx, pal = scene()
     label = (os.environ.get("LANDSCAPE_LABEL") or now.tzname() or TZ).upper()
-    if _cache["idx"] is None or time.time() - _cache["at"] > MAX_AGE:
-        idx, pal, _ = G.render_clean(now, LAT, LON, label)
-        _cache.update(at=time.time(), idx=idx, pal=pal)
-    out = G.stamp_clock(_cache["idx"], _cache["pal"], now, label)
+    t = time.time()
+    out = G.stamp_clock(idx, pal, now, label)
     buf = io.BytesIO()
-    G.encode_gif(out, _cache["pal"], buf)
+    G.encode_gif(out, pal, buf)
+    _timing["gif"] = time.time() - t
     return buf.getvalue()
 
 
@@ -52,5 +61,6 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0")
         self.send_header("Expires", "0")
+        self.send_header("Server-Timing", ", ".join(f"{k};dur={v * 1000:.0f}" for k, v in _timing.items()))
         self.end_headers()
         self.wfile.write(body)

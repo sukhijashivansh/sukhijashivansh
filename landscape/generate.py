@@ -1328,8 +1328,9 @@ def scrim_art():
 
 
 def render_clean(now, lat, lon, label):
-    """Render the animated scene without the clock.
-    Returns (idx, pal, scene): idx (F, H*SCALE, W*SCALE) palette indices (255 = transparent)."""
+    """Render the animated scene without the clock, at art resolution.
+    Returns (idx, pal, scene): idx (F, H, W) palette indices (255 = transparent);
+    upscale with upscale() before stamping the clock."""
     scene = Scene(now, lat, lon, label)
     scene.build()
     sa = scrim_art()[..., None]
@@ -1351,8 +1352,11 @@ def render_clean(now, lat, lon, label):
     small = np.stack([np.array(Image.fromarray(f).quantize(palette=pal_img, dither=Image.Dither.NONE))
                       for f in frames])
     small[:, corner_mask()] = 255
-    idx = small.repeat(SCALE, axis=1).repeat(SCALE, axis=2)
-    return idx, pal, scene
+    return small, pal, scene
+
+
+def upscale(idx):
+    return idx.repeat(SCALE, axis=1).repeat(SCALE, axis=2)
 
 
 def stamp_clock(idx, pal, now, label):
@@ -1394,8 +1398,8 @@ def main():
     tz = ZoneInfo(a.tz)
     now = datetime.fromisoformat(a.time).replace(tzinfo=tz) if a.time else datetime.now(tz)
     label = (a.label or now.tzname() or a.tz).upper()
-    idx, pal, scene = render_clean(now, a.lat, a.lon, label)
-    idx = stamp_clock(idx, pal, now, label)
+    small, pal, scene = render_clean(now, a.lat, a.lon, label)
+    idx = stamp_clock(upscale(small), pal, now, label)
     encode_gif(idx, pal, a.out)
     if a.preview:
         fr = idx[F // 3]
