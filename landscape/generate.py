@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Time-aware pixel-art landscape for a GitHub profile README.
 
-Renders a looping GIF whose sky, light, sun, moon and clock match the real
-time (and real sun/moon position) at a location. Run it on a schedule (see
-.github/workflows/landscape.yml) and the README image follows the day.
+Renders a looping GIF whose sky, light, sun and moon match the real time
+(and real sun/moon position) at a location: pure art, no text. The live
+image is served by api/landscape.py; .github/workflows/landscape.yml keeps a
+fallback copy on the output branch.
 
   python generate.py --out landscape.gif
   python generate.py --time 2026-12-17T18:05 --out sunset.gif   # preview any time
@@ -16,7 +17,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw
 
 W, H = 400, 200          # art resolution
 SCALE = 2                # output pixel size -> 800x400
@@ -264,9 +265,8 @@ class Scene:
     RIGHT = [(262, 200), (268, 186), (278, 173), (288, 165), (300, 157), (312, 153), (340, 152),
              (370, 150), (400, 149)]
 
-    def __init__(self, local_dt, lat, lon, label):
+    def __init__(self, local_dt, lat, lon):
         self.local = local_dt
-        self.label = label
         utc = local_dt.astimezone(timezone.utc)
         decl, ha = solar(utc, lon)
         self.alt, self.ha, self.pm = altitude(lat, decl, ha), ha, ha > 0
@@ -1250,50 +1250,7 @@ class Scene:
             blend(img, [y - 1, y - 1, y + 1, y + 1], [x - 1, x + 1, x - 1, x + 1], FIREFLY, 0.12 * b)
 
 
-# ---------------------------------------------------------------- clock overlay
-FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
-
-
-def _font(name, size):
-    return ImageFont.truetype(os.path.join(FONT_DIR, name), size)
-
-
-def text_layer(dt, label):
-    """Crisp anti-aliased clock with a soft shadow, drawn at full resolution (Inter, OFL)."""
-    ow, oh = W * SCALE, H * SCALE
-    hm = dt.strftime("%I:%M").lstrip("0")
-    ampm = dt.strftime("%p")
-    line2 = dt.strftime("%A, %-d %B")
-    f_time, f_ampm = _font("Inter-Bold.ttf", 60), _font("Inter-Bold.ttf", 26)
-    f_tz, f2 = _font("Inter-SemiBold.ttf", 26), _font("Inter-SemiBold.ttf", 21)
-    margin, top = 26, 16
-    d0 = ImageDraw.Draw(Image.new("L", (1, 1)))
-    w_hm = d0.textlength(hm, font=f_time)
-    w_ap = d0.textlength(ampm, font=f_ampm)
-    w_tz = d0.textlength(label, font=f_tz)
-    right = ow - margin
-
-    def layout(draw, fill):          # "2:28 AM IST" / "Friday, 18 December"
-        base = top + 60
-        x_tz = right - w_tz
-        x_ap = x_tz - 7 - w_ap
-        draw.text((x_tz, base), label, font=f_tz, fill=fill, anchor="ls")
-        draw.text((x_ap, base), ampm, font=f_ampm, fill=fill, anchor="ls")
-        draw.text((x_ap - 8 - w_hm, base), hm, font=f_time, fill=fill, anchor="ls")
-        draw.text((right, base + 14), line2, font=f2, fill=fill, anchor="ra")
-
-    shadow = Image.new("L", (ow, oh), 0)
-    layout(ImageDraw.Draw(shadow), 255)
-    shadow = shadow.filter(ImageFilter.GaussianBlur(3))
-    over = Image.new("RGBA", (ow, oh), (0, 0, 0, 0))
-    over.putalpha(shadow.point(lambda v: int(v * 0.55)))
-    over = over.transform(over.size, Image.AFFINE, (1, 0, -1, 0, 1, -2))
-    txt = Image.new("RGBA", (ow, oh), (0, 0, 0, 0))
-    layout(ImageDraw.Draw(txt), (250, 250, 252, 255))
-    over.alpha_composite(txt)
-    return over
-
-
+# ---------------------------------------------------------------- output
 def encode_gif(idx, pal, fp):
     """idx: (frames, h, w) palette indices, 255 = transparent. Unchanged pixels are stored as
     transparent so each frame only carries what moved."""
@@ -1320,29 +1277,17 @@ def corner_mask(rad=6):
     return m
 
 
-def scrim_art():
-    """The clock's soft dark backdrop at art resolution."""
-    ow = W * SCALE
-    yy, xx = (YY + 0.5) * SCALE, (XX + 0.5) * SCALE
-    return np.exp(-(((xx - ow) / 300.0) ** 2 + ((yy - 10) / 120.0) ** 2)) * (70 / 255)
-
-
-def render_clean(now, lat, lon, label):
-    """Render the animated scene without the clock, at art resolution.
-    Returns (idx, pal, scene): idx (F, H, W) palette indices (255 = transparent);
-    upscale with upscale() before stamping the clock."""
-    scene = Scene(now, lat, lon, label)
+def render_clean(now, lat, lon):
+    """Render the animated scene at art resolution.
+    Returns (idx, pal, scene): idx (F, H, W) palette indices (255 = transparent)."""
+    scene = Scene(now, lat, lon)
     scene.build()
-    sa = scrim_art()[..., None]
-    frames = [np.clip(scene.render(t) * (1 - sa), 0, 255).astype(np.uint8) for t in range(F)]
-    # Palette sample: whole frames (weighted by area), every distinct colour of the animation once,
-    # and a grey ramp for the clock's text and shadow.
+    frames = [np.clip(scene.render(t), 0, 255).astype(np.uint8) for t in range(F)]
+    # Palette sample: whole frames (weighted by area) plus every distinct colour of the animation once.
     sample = [f.reshape(-1, 3) for f in frames[:: F // 6][:6]]
     uniq = np.unique(np.concatenate([f.reshape(-1, 3) for f in frames[:: 3]]) >> 2, axis=0) << 2
     total = sum(len(x) for x in sample)
     sample.append(np.repeat(uniq, max(1, total // (3 * len(uniq))), axis=0))
-    ramp = np.repeat(np.linspace(0, 252, 22).astype(np.uint8)[:, None], 3, axis=1)
-    sample.append(np.repeat(ramp, total // 200, axis=0))
     sample = np.concatenate(sample).astype(np.uint8)
     side = int(math.ceil(math.sqrt(len(sample))))
     sample = np.concatenate([sample, np.repeat(sample[:1], side * side - len(sample), axis=0)])
@@ -1359,37 +1304,11 @@ def upscale(idx):
     return idx.repeat(SCALE, axis=1).repeat(SCALE, axis=2)
 
 
-def stamp_clock(idx, pal, now, label):
-    """Draw the clock onto clean frames (returns a new array). Fast: only touches the text."""
-    pal = np.asarray(pal, dtype=np.float32)
-    over = np.asarray(text_layer(now, label))
-    alpha = over[..., 3]
-    ys, xs = np.nonzero(alpha)
-    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
-    a = alpha[y0:y1, x0:x1].astype(np.float32) / 255
-    col = over[y0:y1, x0:x1, :3].astype(np.float32)
-    m = a > 0
-    out = idx.copy()
-    region = out[:, y0:y1, x0:x1]
-    sel = region[:, m]
-    keep = sel == 255
-    rgb = pal[np.minimum(sel, 254)]
-    rgb = rgb * (1 - a[m][None, :, None]) + col[m][None] * a[m][None, :, None]
-    rgb = np.round(rgb).astype(np.int32)
-    keys = (rgb[..., 0] << 16) | (rgb[..., 1] << 8) | rgb[..., 2]
-    uniq, inv = np.unique(keys, return_inverse=True)
-    uc = np.stack([(uniq >> 16) & 255, (uniq >> 8) & 255, uniq & 255], axis=1).astype(np.float32)
-    near = np.argmin(((uc[:, None, :] - pal[None]) ** 2).sum(-1), axis=1).astype(np.uint8)
-    region[:, m] = np.where(keep, sel, near[inv.reshape(keys.shape)])
-    return out
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tz", default=os.environ.get("LANDSCAPE_TZ", "Asia/Kolkata"))
     ap.add_argument("--lat", type=float, default=float(os.environ.get("LANDSCAPE_LAT", 28.61)))
     ap.add_argument("--lon", type=float, default=float(os.environ.get("LANDSCAPE_LON", 77.21)))
-    ap.add_argument("--label", default=os.environ.get("LANDSCAPE_LABEL"))
     ap.add_argument("--time", help="local time to render, e.g. 2026-12-17T18:05 (default: now)")
     ap.add_argument("--out", default="landscape.gif")
     ap.add_argument("--preview", help="also save one frame as PNG here")
@@ -1397,15 +1316,14 @@ def main():
 
     tz = ZoneInfo(a.tz)
     now = datetime.fromisoformat(a.time).replace(tzinfo=tz) if a.time else datetime.now(tz)
-    label = (a.label or now.tzname() or a.tz).upper()
-    small, pal, scene = render_clean(now, a.lat, a.lon, label)
-    idx = stamp_clock(upscale(small), pal, now, label)
+    small, pal, scene = render_clean(now, a.lat, a.lon)
+    idx = upscale(small)
     encode_gif(idx, pal, a.out)
     if a.preview:
         fr = idx[F // 3]
         rgb = np.concatenate([pal, [[0, 0, 0]]])[fr]
         Image.fromarray(rgb.astype(np.uint8)).save(a.preview)
-    print(f"{a.out}: {now:%Y-%m-%d %H:%M} {label} sun {scene.alt:+.1f}° "
+    print(f"{a.out}: {now:%Y-%m-%d %H:%M %Z} sun {scene.alt:+.1f}° "
           f"moon {scene.moon_alt:+.1f}° ({scene.illum:.0%} lit) -> {scene.phase()}")
 
 

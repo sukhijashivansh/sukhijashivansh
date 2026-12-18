@@ -1,6 +1,6 @@
 name: Landscape
 
-# Redraws the profile landscape so its sky, sun, moon and clock follow the day.
+# Redraws the profile landscape so its sky, sun and moon follow the day.
 on:
   schedule:
     - cron: "7 */2 * * *"   # fallback image only; the live image is drawn by api/landscape.py
