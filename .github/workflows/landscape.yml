@@ -3,7 +3,7 @@ name: Landscape
 # Redraws the profile landscape so its sky, sun, moon and clock follow the day.
 on:
   schedule:
-    - cron: "3,13,23,33,43,53 * * * *"   # every 10 min, off the busy :00/:30 marks (GitHub may still start late)
+    - cron: "7 */2 * * *"   # fallback image only; the live image is drawn by api/landscape.py
   workflow_dispatch:
   push:
     branches: [main]
@@ -30,13 +30,13 @@ jobs:
           LANDSCAPE_TZ: Asia/Kolkata
           LANDSCAPE_LAT: "28.61"   # change to your city for exact sunrise/sunset
           LANDSCAPE_LON: "77.21"
-        run: mkdir -p dist && python landscape/generate.py --out dist/landscape.gif --frames-out dist/frames.npz
+        run: mkdir -p dist && python landscape/generate.py --out dist/landscape.gif
       - name: Publish to the output branch (force-pushed, so history stays tiny)
         run: |
           cd dist
           git init -q -b output
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add landscape.gif frames.npz
+          git add landscape.gif
           git commit -q -m "landscape $(date -u +%FT%TZ)"
           git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" output

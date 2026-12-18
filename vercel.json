@@ -3,7 +3,7 @@
   "functions": {
     "api/landscape.py": {
       "includeFiles": "landscape/**",
-      "maxDuration": 10
+      "maxDuration": 30
     }
   },
   "rewrites": [
