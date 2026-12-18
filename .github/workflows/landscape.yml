@@ -37,6 +37,7 @@ jobs:
           git init -q -b output
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add landscape.gif
+          echo '{"git": {"deploymentEnabled": false}}' > vercel.json   # Vercel: don't build this branch
+          git add landscape.gif vercel.json
           git commit -q -m "landscape $(date -u +%FT%TZ)"
           git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" output
