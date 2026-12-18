@@ -2,6 +2,10 @@
   "framework": null,
   "functions": {
     "api/landscape.py": {
+      "includeFiles": "landscape/blobstore.py",
+      "maxDuration": 10
+    },
+    "api/scene.py": {
       "includeFiles": "landscape/*.py",
       "maxDuration": 60
     }
