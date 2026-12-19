@@ -67,6 +67,7 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "image/gif")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-cache, max-age=0")
+        self.send_header("Access-Control-Allow-Origin", "*")   # lets pages read its colours
         self.send_header("Server-Timing", f"serve;dur={(time.time() - t) * 1000:.0f}")
         self.end_headers()
         self.wfile.write(body)
